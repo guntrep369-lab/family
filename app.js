@@ -238,6 +238,7 @@
   }
   function cover() {
     return '<section class="cover"><div class="cover-in">' +
+      '<img class="cover-art" src="art/cover-house.webp" alt="" width="150" height="150" decoding="async">' +
       '<h1 class="cover-title">บ้านเรา</h1><div class="cover-line"></div>' +
       '<p class="cover-sub">จดเงินที่ยืมกันในบ้าน<br>ดูยอดค้างได้ทุกเมื่อจากมือถือ</p></div></section>';
   }
@@ -305,7 +306,7 @@
       '<button type="button" data-k="0">0</button>' +
       '<button type="button" class="pad-txt" data-k="B" aria-label="ลบตัวเลข">' + icon('del') + '</button>';
     app.innerHTML = '<main class="pin-wrap"><div class="pin">' +
-      '<div class="pin-mark" aria-hidden="true">' + icon(o.mark || 'lock') + '</div>' +
+      (o.mark ? '<div class="pin-mark" aria-hidden="true">' + icon(o.mark) + '</div>' : '<img class="pin-art" src="art/lock-door.webp" alt="" width="84" height="84" decoding="async">') +
       '<h1 id="pin-title">' + esc(o.title) + '</h1>' +
       '<p class="muted pin-sub">' + esc(o.sub || '') + '</p>' +
       '<div class="dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>' +
@@ -428,7 +429,7 @@
       body = '<h1>เครื่องนี้ไม่ได้ผูกกับชื่อในบ้านแล้ว</h1><p class="muted" style="margin-top:8px">อาจมีการใช้รหัสเชิญชื่อเดียวกันในเครื่องอื่น ขอรหัสเชิญใหม่จากผู้ดูแลในบ้าน</p>' +
         '<div class="btn-row" style="margin-top:18px"><button class="btn primary" data-act="invite-here">ใส่รหัสเชิญใหม่</button></div>';
     } else if (i.request) {
-      body = '<h1>ส่งคำขอแล้ว</h1><p class="muted" style="margin-top:8px">รอผู้ดูแลในบ้านกดรับ "' + esc(i.request.name) + '" แล้วกดเช็กอีกครั้ง</p>' +
+      body = '<img class="join-art" src="art/waiting.webp" alt="" width="112" height="112" decoding="async"><h1>ส่งคำขอแล้ว</h1><p class="muted" style="margin-top:8px">รอผู้ดูแลในบ้านกดรับ "' + esc(i.request.name) + '" แล้วกดเช็กอีกครั้ง</p>' +
         '<div class="btn-row" style="margin-top:18px"><button class="btn primary" data-act="recheck">เช็กอีกครั้ง</button></div>';
     } else {
       body = '<h1>' + (i.empty ? 'เริ่มบ้านเรา' : 'ขอเข้าบ้าน') + '</h1>' +
@@ -473,13 +474,16 @@
           (payOf(x.d.lender) ? '<button class="btn small primary" data-act="pay-qr" data-id="' + x.d.id + '">' + icon('qr') + 'สแกนจ่าย</button>'
             : '<a class="btn small" href="#debt/' + x.d.id + '">ดู</a>') + '</li>';
       }).join('') + '</ul></section>';
+    } else {
+      h += '<section class="page calm"><img class="calm-art" src="art/all-done.webp" alt="" width="104" height="104" decoding="async">' +
+        '<div><h2>ไม่มีอะไรต้องทำ</h2><p class="muted small">มีรายการรอยืนยัน หรือถึงงวดผ่อนเมื่อไร จะขึ้นตรงนี้</p></div></section>';
     }
     h += '<section class="page"><div class="page-head"><h2>ในบ้าน</h2></div>' +
-      '<a class="mod" href="#debts"><span class="mod-icon">' + icon('book') + '</span><span class="mod-body"><b>สมุดหนี้</b>' +
+      '<a class="mod" href="#debts"><span class="mod-icon art"><img src="art/mod-debt.webp" alt="" width="56" height="56" decoding="async"></span><span class="mod-body"><b>สมุดหนี้</b>' +
       '<span class="muted small">' + (!S.debts.length ? 'ยังไม่ได้จด'
         : [owe ? 'เราค้างรวม ' + money(owe) + ' บาท' : '', owed ? 'คนในบ้านค้างเรา ' + money(owed) + ' บาท' : ''].filter(Boolean).join('<br>') || 'ไม่มียอดค้าง') +
       '</span></span>' + icon('chev', 'chev') + '</a>' +
-      '<a class="mod" href="#loc"><span class="mod-icon">' + icon('pin') + '</span><span class="mod-body"><b>ตำแหน่ง</b>' +
+      '<a class="mod" href="#loc"><span class="mod-icon art"><img src="art/mod-location.webp" alt="" width="56" height="56" decoding="async"></span><span class="mod-body"><b>ตำแหน่ง</b>' +
       '<span class="muted small">' + locSummary() + '</span></span>' + icon('chev', 'chev') + '</a>' +
       '</section>';
     return h;
@@ -498,7 +502,7 @@
     var h = '<div class="page-head"><h1>สมุดหนี้</h1>' +
       (S.debts.length ? '<button class="btn small primary" data-act="debt-new">' + icon('plus') + 'หนี้ก้อนใหม่</button>' : '') + '</div>';
     if (!S.debts.length) {
-      return h + '<section class="page empty"><h2>ยังไม่มีหนี้ในสมุด</h2>' +
+      return h + '<section class="page empty"><img class="empty-art" src="art/empty-debts.webp" alt="" width="132" height="132" decoding="async"><h2>ยังไม่มีหนี้ในสมุด</h2>' +
         '<p>จดก้อนแรกได้เลย เช่น เงินที่ยืมแม่ ใส่ยอดที่ยังค้างตอนนี้ก็ได้</p>' +
         '<button class="btn primary" data-act="debt-new">' + icon('plus') + 'จดหนี้ก้อนแรก</button></section>';
     }
@@ -1566,7 +1570,7 @@
     var link = inviteLink(r.code);
     var msg = m.name + ' เข้าแอปบ้านเราได้เลย\n1) กดลิงก์ ' + link + '\n2) ใส่รหัสเชิญ ' + r.code.slice(0, 3) + ' ' + r.code.slice(3) +
       '\n3) ตั้งรหัส 6 หลักของตัวเอง ไว้เปิดแอปครั้งต่อไป\n(รหัสเชิญใช้ได้ครั้งเดียว ถึง ' + until + ')';
-    var b = '<p class="muted">ส่งรหัสนี้ให้ ' + esc(m.name) + ' ใช้ได้ครั้งเดียว ถึง ' + esc(until) + '</p>' +
+    var b = '<img class="sheet-art" src="art/invite-key.webp" alt="" width="88" height="88" decoding="async"><p class="muted">ส่งรหัสนี้ให้ ' + esc(m.name) + ' ใช้ได้ครั้งเดียว ถึง ' + esc(until) + '</p>' +
       '<div class="invite-code" aria-label="รหัสเชิญ ' + r.code.split('').join(' ') + '">' + r.code.slice(0, 3) + '<span></span>' + r.code.slice(3) + '</div>' +
       '<div class="btn-row"><a class="btn primary" href="https://line.me/R/share?text=' + encodeURIComponent(msg) + '" target="_blank" rel="noopener">ส่งทาง LINE</a>' +
       '<button class="btn" type="button" id="inv-copy">' + icon('copy') + 'คัดลอก</button></div>' +
