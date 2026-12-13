@@ -634,3 +634,63 @@ test('พร้อมเพย์: เห็นเฉพาะเจ้าขอ
   await as('gun');
   assert.deepEqual((await one('select public.fam_pay_list()')).lenders, {});
 });
+
+test('หน้าตาแอป + เบอร์โทร: ตั้งเองได้ / ผู้ดูแลตั้งหน้าตาให้ได้แต่เปลี่ยนเบอร์คนอื่นไม่ได้ / เบอร์เห็นเฉพาะคนในบ้าน', async () => {
+  const { as, q, one, err, ids } = await family();
+  const look = (p, m) => (m ? q('select public.fam_look_set($1, $2)', [p, m]) : q('select public.fam_look_set($1)', [p]));
+  const row = async (id) => (await one('select public.fam_me()')).members.find(m => m.id === id);
+
+  // คนนอก / ยังไม่อยู่ในบ้าน
+  await as('anon');
+  assert.match(await err('select public.fam_look_set($1)', [{ big: true }]), /permission denied/);
+  await as('out');
+  assert.match(await err('select public.fam_look_set($1)', [{ big: true }]), /ยังไม่ได้อยู่ในบ้าน/);
+  await q("select public.fam_request('คนแปลกหน้า')");
+  assert.deepEqual((await one('select public.fam_me()')).members, []);   // ยังไม่ได้รับเข้าบ้าน = ไม่เห็นเบอร์ใคร
+
+  // แม่ตั้งของตัวเอง
+  await as('mom');
+  await look({ big: true, simple: true, phone: ' 081-234-5678 ' });
+  let me = (await one('select public.fam_me()')).me;
+  assert.equal(me.big_text, true); assert.equal(me.simple_home, true); assert.equal(me.phone, '0812345678');
+  assert.match(await err('select public.fam_look_set($1)', [{ phone: '12345' }]), /9–10 หลัก/);
+  assert.match(await err('select public.fam_look_set($1)', [{ phone: '1812345678' }]), /ขึ้นต้นด้วย 0/);
+  assert.match(await err('select public.fam_look_set($1)', [[1, 2]]), /ไม่ถูกต้อง/);
+  await look({ big: false });                                            // ส่งแค่บางค่า ค่าอื่นไม่เปลี่ยน
+  me = (await one('select public.fam_me()')).me;
+  assert.equal(me.big_text, false); assert.equal(me.simple_home, true); assert.equal(me.phone, '0812345678');
+  assert.match(await err('select phone from public.members'), /permission denied/);
+
+  // เบียร์ (คนในบ้าน) เห็นเบอร์แม่ แต่ไม่เห็นหน้าตาที่แม่ตั้ง และตั้งให้แม่ไม่ได้
+  await as('sis');
+  let r = await row(ids.mom);
+  assert.equal(r.phone, '0812345678'); assert.equal(r.big, null); assert.equal(r.simple, null);
+  assert.match(await err('select public.fam_look_set($1, $2)', [{ big: true }, ids.mom]), /เฉพาะผู้ดูแล/);
+
+  // ผู้ดูแลตั้งหน้าตาให้แม่ได้ เปลี่ยนเบอร์แม่ไม่ได้
+  await as('gun');
+  r = await row(ids.mom);
+  assert.equal(r.big, false); assert.equal(r.simple, true);
+  await look({ big: true, simple: true }, ids.mom);
+  assert.equal((await row(ids.mom)).big, true);
+  assert.match(await err('select public.fam_look_set($1, $2)', [{ phone: '0899999999' }, ids.mom]), /เจ้าตัวใส่เอง/);
+  assert.match(await err('select public.fam_look_set($1, $2)', [{ big: true }, '99999999-9999-4999-8999-999999999999']), /ไม่พบ/);
+  await look({ phone: '02-123-4567' });                                  // เบอร์บ้าน 9 หลักได้
+  assert.equal((await one('select public.fam_me()')).me.phone, '021234567');
+
+  // แม่ถูกปิดบัญชี → เบอร์แม่ไม่โผล่ · แม่เองตั้งอะไรไม่ได้
+  await q('select public.fam_member_set($1, $2, $3, false)', [ids.mom, 'แม่', 'member']);
+  await as('sis');
+  assert.equal((await row(ids.mom)).phone, null);
+  await as('mom');
+  assert.match(await err('select public.fam_look_set($1)', [{ big: true }]), /ยังไม่ได้อยู่ในบ้าน/);
+
+  // ลบเบอร์ (ส่งค่าว่าง)
+  await as('gun');
+  await q('select public.fam_member_set($1, $2, $3, true)', [ids.mom, 'แม่', 'member']);
+  await as('mom');
+  await look({ phone: '' });
+  assert.equal((await one('select public.fam_me()')).me.phone, null);
+  await as('sis');
+  assert.equal((await row(ids.mom)).phone, null);
+});

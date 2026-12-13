@@ -95,6 +95,8 @@
       addPerson: function (name) { return rpc('fam_add_person', { p_name: name }); },
       setMember: function (id, name, role, active) { return rpc('fam_member_set', { p_id: id, p_name: name, p_role: role, p_active: active }); },
       setMyName: function (name) { return rpc('fam_set_my_name', { p_name: name }); },
+      // หน้าตาแอป + เบอร์โทร — member ว่าง = ของตัวเอง / ใส่ = ผู้ดูแลตั้งให้ (เปลี่ยนเบอร์คนอื่นไม่ได้)
+      lookSet: function (p, member) { return rpc('fam_look_set', member ? { p: p, p_member: member } : { p: p }); },
       async debts() {
         var r = await sb.from('debts').select('*, entries:debt_entries(*)').order('at');
         if (r.error) throw fail(r.error);
@@ -206,6 +208,15 @@
       if (!D.members.some(function (m) { return m.role === 'admin' && m.active && m.user_id; })) throw new Error('ต้องเหลือผู้ดูแลที่ใช้งานอยู่อย่างน้อย 1 คน');
     }
     function copy(v) { return JSON.parse(JSON.stringify(v)); }
+    // หน้าตาแอป (C6): แม่ในโหมดทดลองเปิดตัวหนังสือใหญ่ + หน้าแรกแบบง่ายไว้ · ลูกใส่เบอร์ปลอม (โทรไม่ติดใคร)
+    if (!D.lookV) {
+      D.lookV = 1;
+      D.members.forEach(function (m) {
+        m.big_text = m.name === 'แม่'; m.simple_home = m.name === 'แม่';
+        m.phone = m.name === 'พี่ต้น' ? '0000000000' : m.name === 'น้องเบียร์' ? '0000000001' : null;
+      });
+      save();
+    }
     function pays() {
       if (!D.pay) {
         D.pay = {};
@@ -282,6 +293,8 @@
           members: m && m.active ? D.members.map(function (x) {
             var inv = isAdmin && (D.invites || []).find(function (i) { return i.member_id === x.id && i.expires_at > new Date().toISOString(); });
             return { id: x.id, name: x.name, role: x.role, active: x.active, linked: !!x.user_id, email: isAdmin ? x.email : null,
+              phone: x.active ? x.phone || null : null,
+              big: isAdmin ? !!x.big_text : null, simple: isAdmin ? !!x.simple_home : null,
               invite_until: inv ? inv.expires_at : null };
           }) : [],
           requests: isAdmin ? D.requests : [],
@@ -346,6 +359,27 @@
         if (!m || !m.active) return no('ยังไม่ได้อยู่ในบ้าน');
         if (!name) return no('ใส่ชื่อก่อน');
         m.name = name; save(); return wait();
+      },
+      lookSet: function (p, member) {
+        var me = mid();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!p || typeof p !== 'object' || Array.isArray(p)) return no('ข้อมูลไม่ถูกต้อง');
+        var id = member || me;
+        if (id !== me) {
+          if (!admin()) return no('เฉพาะผู้ดูแล');
+          if ('phone' in p) return no('เบอร์โทรต้องให้เจ้าตัวใส่เอง');
+        }
+        var m = D.members.find(function (x) { return x.id === id; });
+        if (!m) return no('ไม่พบชื่อนี้ในบ้าน');
+        var ph;
+        if ('phone' in p) {
+          ph = String(p.phone == null ? '' : p.phone).replace(/[^0-9]/g, '');
+          if (ph && !/^0[0-9]{8,9}$/.test(ph)) return no('เบอร์โทรต้องมี 9–10 หลัก ขึ้นต้นด้วย 0');
+        }
+        if ('big' in p) m.big_text = !!p.big;
+        if ('simple' in p) m.simple_home = !!p.simple;
+        if ('phone' in p) m.phone = ph || null;
+        save(); return wait();
       },
       debts: function () {
         var me = mid();

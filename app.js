@@ -62,6 +62,8 @@
     ext: '<path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
     qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2.5v2.5H14zM17.5 17.5H20V20h-2.5zM14 19v1M20 14v1.5"/>',
     ask: '<path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9.2 9.2 0 0 0 0 13M18.5 5.5a9.2 9.2 0 0 1 0 13"/><circle cx="12" cy="12" r="1.8"/>',
+    phone: '<path d="M6.5 3.5h3l1.8 4.6-2.3 1.5a11.5 11.5 0 0 0 5.4 5.4l1.5-2.3 4.6 1.8v3a2 2 0 0 1-2.2 2A16.5 16.5 0 0 1 4.5 5.7a2 2 0 0 1 2-2.2z"/>',
+    mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>',
   };
   function icon(n, cls) {
     return '<svg class="' + (cls || '') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + IC[n] + '</svg>';
@@ -187,6 +189,7 @@
     if (!S.sess) return paintStart();
     var m = me();
     if (!m || !m.active) { document.body.classList.add('no-tabs'); return paintJoin(); }
+    applyLook(m);
     var r = route(), html;
     if (r.page === 'debt') html = pageDebt(r.id);
     else if (r.page === 'debts') html = pageDebts();
@@ -468,42 +471,195 @@
   }
 
   /* บ้าน */
-  function pageHome() {
-    var m = me(), list = todos(), d = new Date();
+  /* ── หน้าตาแอป (C6) ───────────────────────────────────────────────────────
+   * ตัวหนังสือใหญ่ = html.big (ทุกขนาดใน app.css คูณ --fs) · จำไว้ในเครื่องด้วย หน้าใส่รหัสครั้งหน้าจะใหญ่ตั้งแต่แรก
+   * หน้าแรกแบบง่าย = ปุ่มใหญ่ไม่กี่ปุ่ม + ปุ่มโทรหาคนในบ้าน (เบอร์ที่เจ้าตัวใส่เอง) */
+  function applyLook(m) {
+    var big = !!(m && m.big_text);
+    document.documentElement.classList.toggle('big', big);
+    try { localStorage.setItem(keyOf('big'), big ? '1' : '0'); } catch (e) { /* โหมดส่วนตัว: ไม่จำก็ไม่เป็นไร */ }
+  }
+  function phoneText(p) {
+    p = String(p || '');
+    return p.length === 10 ? p.slice(0, 3) + '-' + p.slice(3, 6) + '-' + p.slice(6) : p.slice(0, 2) + '-' + p.slice(2, 5) + '-' + p.slice(5);
+  }
+
+  /* ── ทะเบียนโมดูล ─────────────────────────────────────────────────────────
+   * หน้าบ้าน (แบบปกติและแบบง่าย) วาดจากรายการนี้ — โมดูลใหม่เพิ่มที่นี่ที่เดียว
+   * id · name · art (art/mod-*.webp) · href (route) · on(me) ใครเปิดใช้ (ไม่ใส่ = ทุกคน) · line() บรรทัดสรุปใต้ชื่อ */
+  var MODS = [
+    { id: 'debt', name: 'สมุดหนี้', art: 'art/mod-debt.webp', href: '#debts', line: debtLine },
+    { id: 'loc', name: 'ตำแหน่ง', art: 'art/mod-location.webp', href: '#loc', line: locSummary },
+  ];
+  function mods() { var m = me(); return MODS.filter(function (x) { return !x.on || x.on(m); }); }
+  function modLink(x, big) {
+    return '<a class="mod' + (big ? ' big' : '') + '" href="' + x.href + '"><span class="mod-icon art"><img src="' + x.art + '" alt="" width="56" height="56" decoding="async"></span>' +
+      '<span class="mod-body"><b>' + esc(x.name) + '</b><span class="muted small">' + x.line() + '</span></span>' + icon('chev', 'chev') + '</a>';
+  }
+  function debtLine() {
     var owe = 0, owed = 0;
     S.debts.forEach(function (x) { if (x.closed) return; var b = Math.max(0, calc(x).bal); if (side(x).iBorrow) owe += b; else owed += b; });
-    var h = '<header class="hello"><h1>สวัสดี ' + esc(m.name) + '</h1>' +
-      '<p class="muted">' + d.toLocaleDateString('th-TH', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) + '</p></header>';
-    var asks = pings();
-    if (list.length || asks.length) {
-      h += '<section class="page"><div class="page-head"><h2>ต้องทำ</h2></div><ul class="todo">' + asks.map(askItem).join('') + list.map(function (x) {
-        if (x.t === 'ok') {
-          return '<li><div class="what"><b>' + esc(who(x.e.created_by)) + '</b>จดว่า' + (x.e.kind === 'repay' ? 'คืนเงิน' : 'ให้ยืมเพิ่ม') +
-            ' <b class="num">' + money(x.e.amount) + '</b> บาท<br><span class="muted small">' + esc(x.v.head) + ' · ' + dShort(x.e.on_date) + '</span></div>' +
-            '<button class="btn small primary" data-act="ok" data-id="' + x.e.id + '">ยืนยัน</button></li>';
-        }
-        if (x.t === 'paid') {
-          return '<li><div class="what"><b>' + esc(x.v.head) + '</b> คืนครบแล้ว<br><span class="muted small">ดูใบปิดหนี้ แล้วกดปิดหนี้ก้อนนี้ได้</span></div>' +
-            '<a class="btn small" href="#debt/' + x.d.id + '">ดู</a></li>';
-        }
-        return '<li><div class="what">' + esc(x.v.head) + ' เดือนนี้ยังขาด <b class="num">' + money(x.p.need) + '</b> บาท<br>' +
-          '<span class="small ' + (x.p.late ? 'late' : 'muted') + '">' + dueText(x.p) + '</span></div>' +
-          (payOf(x.d.lender) ? '<button class="btn small primary" data-act="pay-qr" data-id="' + x.d.id + '">' + icon('qr') + 'สแกนจ่าย</button>'
-            : '<a class="btn small" href="#debt/' + x.d.id + '">ดู</a>') + '</li>';
-      }).join('') + '</ul></section>';
-    } else {
-      h += '<section class="page calm"><img class="calm-art" src="art/all-done.webp" alt="" width="104" height="104" decoding="async">' +
+    if (!S.debts.length) return 'ยังไม่ได้จด';
+    return [owe ? 'เราค้างรวม ' + money(owe) + ' บาท' : '', owed ? 'คนในบ้านค้างเรา ' + money(owed) + ' บาท' : ''].filter(Boolean).join('<br>') || 'ไม่มียอดค้าง';
+  }
+
+  /* รายการต้องทำ — ใช้ทั้งหน้าบ้านปกติและแบบง่าย (แบบง่าย: ปุ่มเต็มความกว้าง คำบนปุ่มบอกชัดว่ากดแล้วเกิดอะไร) */
+  function todoRows() {
+    var rows = pings().map(function (p) {
+      return { what: '<b>' + esc(member(p.from).name) + '</b>ขอดูตำแหน่งของคุณ<br><span class="muted small">' + ago(p.at) + '</span>',
+        main: { act: 'loc-reply', id: p.from, ic: 'locate', t: 'ส่งให้', big: 'ส่งตำแหน่งให้' } };
+    });
+    todos().forEach(function (x) {
+      if (x.t === 'ok') {
+        var gotMoney = x.e.kind === 'repay' ? !x.v.iBorrow : x.v.iBorrow; // เราเป็นคนได้รับเงินในรายการนี้
+        rows.push({ what: '<b>' + esc(who(x.e.created_by)) + '</b>จดว่า' + (x.e.kind === 'repay' ? 'คืนเงิน' : 'ให้ยืมเพิ่ม') +
+            ' <b class="num">' + money(x.e.amount) + '</b> บาท<br><span class="muted small">' + esc(x.v.head) + ' · ' + dShort(x.e.on_date) + '</span>',
+          main: { act: 'ok', id: x.e.id, t: 'ยืนยัน', big: gotMoney ? 'ได้รับเงินแล้ว' : 'ถูกต้อง ยืนยัน' },
+          alt: { href: '#debt/' + x.d.id, t: 'ดูก่อน' } });
+      } else if (x.t === 'paid') {
+        rows.push({ what: '<b>' + esc(x.v.head) + '</b> คืนครบแล้ว<br><span class="muted small">ดูใบปิดหนี้ แล้วกดปิดหนี้ก้อนนี้ได้</span>',
+          main: { href: '#debt/' + x.d.id, t: 'ดู', big: 'ดูใบปิดหนี้', plain: true } });
+      } else {
+        rows.push({ what: esc(x.v.head) + ' เดือนนี้ยังขาด <b class="num">' + money(x.p.need) + '</b> บาท<br>' +
+            '<span class="small ' + (x.p.late ? 'late' : 'muted') + '">' + dueText(x.p) + '</span>',
+          main: payOf(x.d.lender) ? { act: 'pay-qr', id: x.d.id, ic: 'qr', t: 'สแกนจ่าย' } : { href: '#debt/' + x.d.id, t: 'ดู', big: 'ดูหนี้ก้อนนี้', plain: true },
+          alt: payOf(x.d.lender) ? { href: '#debt/' + x.d.id, t: 'ดู' } : null });
+      }
+    });
+    return rows;
+  }
+  function todoBtn(b, cls, big) {
+    var t = (big && b.big) || b.t, ic = b.ic ? icon(b.ic) : '';
+    return b.href ? '<a class="btn ' + cls + '" href="' + b.href + '">' + ic + t + '</a>'
+      : '<button class="btn ' + cls + '" data-act="' + b.act + '" data-id="' + esc(b.id) + '">' + ic + t + '</button>';
+  }
+  function todoSection(big) {
+    var rows = todoRows();
+    if (!rows.length) {
+      return '<section class="page calm"><img class="calm-art" src="art/all-done.webp" alt="" width="104" height="104" decoding="async">' +
         '<div><h2>ไม่มีอะไรต้องทำ</h2><p class="muted small">มีรายการรอยืนยัน หรือถึงงวดผ่อนเมื่อไร จะขึ้นตรงนี้</p></div></section>';
     }
-    h += '<section class="page"><div class="page-head"><h2>ในบ้าน</h2></div>' +
-      '<a class="mod" href="#debts"><span class="mod-icon art"><img src="art/mod-debt.webp" alt="" width="56" height="56" decoding="async"></span><span class="mod-body"><b>สมุดหนี้</b>' +
-      '<span class="muted small">' + (!S.debts.length ? 'ยังไม่ได้จด'
-        : [owe ? 'เราค้างรวม ' + money(owe) + ' บาท' : '', owed ? 'คนในบ้านค้างเรา ' + money(owed) + ' บาท' : ''].filter(Boolean).join('<br>') || 'ไม่มียอดค้าง') +
-      '</span></span>' + icon('chev', 'chev') + '</a>' +
-      '<a class="mod" href="#loc"><span class="mod-icon art"><img src="art/mod-location.webp" alt="" width="56" height="56" decoding="async"></span><span class="mod-body"><b>ตำแหน่ง</b>' +
-      '<span class="muted small">' + locSummary() + '</span></span>' + icon('chev', 'chev') + '</a>' +
+    return '<section class="page"><div class="page-head"><h2>ต้องทำ</h2></div><ul class="todo' + (big ? ' big' : '') + '">' + rows.map(function (r) {
+      return '<li><div class="what">' + r.what + '</div>' + (big
+        ? '<div class="acts">' + todoBtn(r.main, 'primary', true) + (r.alt ? todoBtn(r.alt, 'quiet', true) : '') + '</div>'
+        : todoBtn(r.main, 'small' + (r.main.plain ? '' : ' primary'), false)) + '</li>';
+    }).join('') + '</ul></section>';
+  }
+  function helloHtml(m) {
+    return '<header class="hello"><h1>สวัสดี ' + esc(m.name) + '</h1>' +
+      '<p class="muted">' + new Date().toLocaleDateString('th-TH', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) + '</p></header>';
+  }
+
+  function pageHome() {
+    var m = me();
+    if (m.simple_home) return pageSimple();
+    return helloHtml(m) + todoSection(false) +
+      '<section class="page"><div class="page-head"><h2>ในบ้าน</h2></div>' + mods().map(function (x) { return modLink(x, false); }).join('') + '</section>';
+  }
+
+  /* หน้าแรกแบบง่าย (สำหรับผู้ใหญ่ในบ้าน) — ต้องทำ · โมดูลปุ่มใหญ่ · โทรหา */
+  function pageSimple() {
+    var m = me();
+    return '<div class="simple">' + helloHtml(m) + todoSection(true) +
+      '<section class="page">' + mods().map(function (x) { return modLink(x, true); }).join('') + '</section>' +
+      callSection() +
+      '<p class="simple-foot"><a class="btn quiet" href="#me">ตั้งค่าหน้าตาแอป</a></p></div>';
+  }
+  function callSection() {
+    var mine = me().id, ppl = members().filter(function (x) { return x.id !== mine && x.active && x.phone; });
+    return '<section class="page"><div class="page-head"><h2>โทรหา</h2></div>' +
+      (ppl.length ? '<div class="calls">' + ppl.map(function (x) {
+        return '<a class="call" href="tel:' + esc(x.phone) + '">' + icon('phone') + '<span>โทรหา ' + esc(x.name) + '<small>' + phoneText(x.phone) + '</small></span></a>';
+      }).join('') + '</div>'
+        : '<p class="muted">ยังไม่มีใครใส่เบอร์โทร ให้ลูก ๆ ใส่เบอร์ของตัวเองในหน้า "ฉัน" แล้วปุ่มโทรจะขึ้นตรงนี้</p>') + '</section>';
+  }
+
+  /* ในหน้า "ฉัน": ตั้งหน้าตาของตัวเอง + เบอร์โทร */
+  function lookSection() {
+    var m = me();
+    return '<section class="page look" id="look"><div class="page-head"><h2>หน้าตาแอป</h2></div>' +
+      '<label class="check"><input type="checkbox" data-look="big"' + (m.big_text ? ' checked' : '') + '><span>ตัวหนังสือใหญ่<br><span class="muted small">ใหญ่ขึ้นทุกหน้า อ่านง่ายขึ้น</span></span></label>' +
+      '<label class="check"><input type="checkbox" data-look="simple"' + (m.simple_home ? ' checked' : '') + '><span>หน้าแรกแบบง่าย<br><span class="muted small">เหลือปุ่มใหญ่ไม่กี่ปุ่ม มีปุ่มโทรหาคนในบ้าน</span></span></label>' +
+      '<div class="phone-row">' + icon('phone') + '<span>' +
+      (m.phone ? '<b class="num">' + phoneText(m.phone) + '</b><br><span class="muted small">คนในบ้านเห็นเบอร์นี้ กดโทรหาคุณได้จากหน้าแรกแบบง่าย</span>'
+        : '<b>เบอร์โทรของฉัน</b><br><span class="muted small">ใส่ไว้ คนในบ้านกดโทรหาคุณได้จากหน้าแรกแบบง่าย</span>') + '</span>' +
+      '<button class="btn small" data-act="phone-set">' + (m.phone ? 'แก้' : 'ใส่เบอร์') + '</button></div>' +
+      (voiceOk() ? '<p class="hint">ช่องบันทึกมีปุ่ม "พูด" แตะแล้วพูดแทนพิมพ์ได้ เสียงถูกส่งไปแปลงเป็นตัวหนังสือที่ Google หรือ Apple (ตามเครื่อง)</p>' : '') +
       '</section>';
-    return h;
+  }
+  function phoneSheet() {
+    var cur = me().phone || '';
+    var b = '<form id="phone-form" novalidate>' +
+      '<p class="muted" style="margin-top:8px">คนในบ้านที่ใช้แอปเห็นเบอร์นี้ คนที่เปิดหน้าแรกแบบง่าย (เช่น พ่อแม่) จะมีปุ่มใหญ่ "โทรหา" ชื่อคุณ</p>' +
+      '<label class="field"><span>เบอร์โทร</span><input class="input num" name="phone" type="tel" inputmode="tel" autocomplete="tel" maxlength="16" placeholder="เช่น 081-234-5678" value="' + esc(cur ? phoneText(cur) : '') + '"></label>' +
+      '<p class="err" role="alert"></p><div class="btn-row"><button class="btn primary" type="submit">บันทึก</button>' +
+      (cur ? '<button class="btn quiet danger" type="button" data-x="drop">ลบเบอร์</button>' : '') + '</div></form>';
+    openSheet('เบอร์โทรของฉัน', b, function (el) {
+      var f = $('#phone-form', el), err = f.querySelector('.err');
+      function save(v, btn, msg) {
+        busy(btn, async function () { await S.api.lookSet({ phone: v }); closeSheet(); await load(); render(); toast(msg); })
+          .catch(function (x) { err.textContent = G.FamData.thaiError(x); });
+      }
+      f.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var d = f.phone.value.replace(/[^0-9]/g, '');
+        if (!/^0[0-9]{8,9}$/.test(d)) { err.textContent = 'เบอร์โทรต้องมี 9–10 หลัก ขึ้นต้นด้วย 0'; f.phone.focus(); return; }
+        save(d, f.querySelector('[type=submit]'), 'บันทึกเบอร์โทรแล้ว');
+      });
+      var drop = f.querySelector('[data-x=drop]');
+      if (drop) drop.addEventListener('click', function () { save('', drop, 'ลบเบอร์โทรแล้ว'); });
+    });
+  }
+
+  /* ── พูดแทนพิมพ์ ─────────────────────────────────────────────────────────────
+   * ช่องที่มี data-voice ได้ปุ่ม "พูด" (เมื่อเครื่องรองรับ) ใช้ตัวฟังเสียงของเบราว์เซอร์ ภาษาไทย
+   * เสียงถูกส่งไปแปลงที่ Google / Apple ตามเครื่อง · เครื่องที่ฟังไทยไม่ได้ จำไว้แล้วไม่โชว์ปุ่มอีก */
+  var SR = G.SpeechRecognition || G.webkitSpeechRecognition;
+  function voiceOk() {
+    if (!SR) return false;
+    try { return localStorage.getItem(keyOf('voice-no')) !== '1'; } catch (e) { return true; }
+  }
+  function addVoice(root) {
+    if (!voiceOk()) return;
+    Array.prototype.forEach.call(root.querySelectorAll('[data-voice]'), function (inp) {
+      if (inp.parentNode.classList.contains('voice-wrap')) return;
+      var w = document.createElement('span'), b = document.createElement('button');
+      w.className = 'voice-wrap';
+      inp.parentNode.insertBefore(w, inp); w.appendChild(inp);
+      b.type = 'button'; b.className = 'mic'; b.setAttribute('aria-pressed', 'false');
+      b.innerHTML = icon('mic') + '<span>พูด</span>';
+      w.appendChild(b);
+      b.addEventListener('click', function () { listen(inp, b); });
+    });
+  }
+  function voiceErr(code) {
+    if (code === 'language-not-supported') {
+      try { localStorage.setItem(keyOf('voice-no'), '1'); } catch (e) { /* ไม่จำก็ไม่เป็นไร */ }
+      Array.prototype.forEach.call(document.querySelectorAll('.mic'), function (b) { b.remove(); });
+      return 'เครื่องนี้ฟังภาษาไทยไม่ได้ ใช้ปุ่มไมค์บนแป้นพิมพ์แทน';
+    }
+    return {
+      'not-allowed': 'ยังไม่ได้อนุญาตให้ใช้ไมค์ กดอนุญาตที่เบราว์เซอร์ หรือใช้ปุ่มไมค์บนแป้นพิมพ์แทน',
+      'service-not-allowed': 'เครื่องนี้ไม่ให้แอปใช้ไมค์ ใช้ปุ่มไมค์บนแป้นพิมพ์แทน',
+      'audio-capture': 'หาไมค์ไม่เจอ',
+      network: 'ต้องต่อเน็ตก่อนถึงจะฟังได้',
+      'no-speech': 'ไม่ได้ยินเสียง แตะ "พูด" แล้วพูดใหม่อีกครั้ง',
+    }[code] || 'ฟังไม่สำเร็จ ลองใหม่อีกครั้ง';
+  }
+  function listen(inp, b) {
+    if (S.rec) { S.rec.stop(); return; }
+    var r = new SR(), base = inp.value.replace(/\s+$/, ''), max = inp.maxLength > 0 ? inp.maxLength : 300;
+    r.lang = 'th-TH'; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
+    function idle() { S.rec = null; b.classList.remove('on'); b.setAttribute('aria-pressed', 'false'); b.lastChild.textContent = 'พูด'; }
+    r.onresult = function (e) {
+      var t = '';
+      for (var i = 0; i < e.results.length; i++) t += e.results[i][0].transcript;
+      inp.value = ((base ? base + ' ' : '') + t.trim()).slice(0, max);
+    };
+    r.onerror = function (e) { if (e.error !== 'aborted') toast(voiceErr(e.error), true); };
+    r.onend = function () { idle(); inp.dispatchEvent(new Event('input', { bubbles: true })); };
+    try { r.start(); } catch (x) { idle(); toast('ฟังไม่สำเร็จ ลองใหม่อีกครั้ง', true); return; }
+    S.rec = r; b.classList.add('on'); b.setAttribute('aria-pressed', 'true'); b.lastChild.textContent = 'หยุด';
   }
 
   function dueText(p) {
@@ -616,6 +772,7 @@
       '<span class="who"><b>' + esc(m.name) + '</b>' + (admin ? '<span class="chip">ผู้ดูแล</span>' : '') + '<br><span class="muted small">' + (S.sess.email ? esc(S.sess.email) : 'เข้าด้วยรหัสเชิญ') + '</span></span>' +
       '<button class="btn small" data-act="my-name">เปลี่ยนชื่อ</button></li></ul>' +
       '<div class="pin-row">' + icon('lock') + '<span>เปิดแอปด้วยรหัส 6 หลัก</span><button class="btn small" data-act="pin-change">เปลี่ยนรหัส</button></div></section>';
+    h += lookSection();
     h += pushSection();
     h += paySection();
 
@@ -1667,10 +1824,11 @@
       body + '</div>';
     if (!sheet.open) sheet.showModal();
     if (onMount) onMount(sheet);
+    addVoice(sheet);
   }
-  function closeSheet() { if (sheet.open) sheet.close(); sheet.innerHTML = ''; }
+  function closeSheet() { if (S.rec) S.rec.abort(); if (sheet.open) sheet.close(); sheet.innerHTML = ''; }
   sheet.addEventListener('click', function (e) { if (e.target === sheet) closeSheet(); });
-  sheet.addEventListener('close', function () { sheet.innerHTML = ''; });
+  sheet.addEventListener('close', function () { if (S.rec) S.rec.abort(); sheet.innerHTML = ''; });
 
   function memberOptions(sel, filter) {
     return members().filter(filter || function () { return true; }).map(function (m) {
@@ -1705,7 +1863,7 @@
     b += '<label class="field"><span>ชื่อเรียก (ไม่ใส่ก็ได้)</span><input class="input" name="title" maxlength="60" placeholder="เช่น ค่าดาวน์รถ" value="' + esc(d ? d.title : '') + '"></label>' +
       '<div class="two"><label class="field"><span>ผ่อนเดือนละ (บาท)</span><input class="input" name="plan_amount" inputmode="decimal" autocomplete="off" placeholder="ไม่มีแผน" value="' + (d && d.plan_amount ? Number(d.plan_amount) : '') + '"></label>' +
       '<label class="field"><span>คืนทุกวันที่</span><select class="input" name="plan_day">' + dayOptions(d ? d.plan_day : 25) + '</select></label></div>' +
-      '<label class="field"><span>บันทึกเพิ่ม (ไม่ใส่ก็ได้)</span><textarea class="input" name="note" maxlength="300">' + esc(d ? d.note : '') + '</textarea></label>';
+      '<label class="field"><span>บันทึกเพิ่ม (ไม่ใส่ก็ได้)</span><textarea class="input" name="note" maxlength="300" data-voice>' + esc(d ? d.note : '') + '</textarea></label>';
     if (d) b += '<label class="check"><input type="checkbox" name="closed"' + (d.closed ? ' checked' : '') + '>ปิดหนี้ก้อนนี้ (เก็บไว้ดู ไม่ขึ้นหน้าบ้าน)</label>';
     b += '<p class="err" role="alert"></p><div class="btn-row"><button class="btn primary" type="submit">' + (d ? 'บันทึก' : 'จดหนี้ก้อนนี้') + '</button></div>';
     if (d && d.created_by === mine) b += '<button class="btn quiet danger wide" type="button" style="margin-top:8px" data-act="debt-delete" data-id="' + d.id + '">ลบหนี้ก้อนนี้ทั้งก้อน</button>';
@@ -1747,7 +1905,7 @@
       '<label class="field"><span>จำนวนเงิน (บาท)</span><input class="input money" name="amount" inputmode="decimal" autocomplete="off" placeholder="0" value="' + (e ? Number(e.amount) : preset && preset.amount ? preset.amount : '') + '"></label>' +
       '<div class="quick" id="quick">' + quick.map(function (q) { return '<button type="button" data-v="' + q[1] + '">' + q[0] + '</button>'; }).join('') + '</div>' +
       '<label class="field"><span>วันที่</span><input class="input" type="date" name="on_date" value="' + (e ? e.on_date : today()) + '" max="' + today() + '"></label>' +
-      '<label class="field"><span>บันทึก (ไม่ใส่ก็ได้)</span><input class="input" name="note" maxlength="200" placeholder="เช่น งวดเดือนนี้" value="' + esc(e ? e.note : preset && preset.note ? preset.note : '') + '"></label>' +
+      '<label class="field"><span>บันทึก (ไม่ใส่ก็ได้)</span><input class="input" name="note" maxlength="200" data-voice placeholder="เช่น งวดเดือนนี้" value="' + esc(e ? e.note : preset && preset.note ? preset.note : '') + '"></label>' +
       '<div class="field"><span>รูปสลิป (ไม่ใส่ก็ได้)</span><div class="slip-pick" id="slip-pick"></div>' +
       '<input type="file" accept="image/*" id="slip-file" class="visually-hidden" tabindex="-1"></div>' +
       '<p class="err" role="alert"></p><div class="btn-row"><button class="btn primary" type="submit">บันทึก</button></div></form>';
@@ -1844,7 +2002,11 @@
     var b = '<form id="person-form" novalidate><label class="field"><span>ชื่อ</span><input class="input" name="name" maxlength="40" required value="' + esc(m ? m.name : '') + '" placeholder="เช่น แม่"></label>';
     if (m) {
       b += '<label class="field"><span>สิทธิ์</span><select class="input" name="role"><option value="member"' + (m.role === 'member' ? ' selected' : '') + '>คนในบ้าน</option><option value="admin"' + (m.role === 'admin' ? ' selected' : '') + '>ผู้ดูแล (รับคนเข้าบ้านได้)</option></select></label>' +
-        '<label class="check"><input type="checkbox" name="active"' + (m.active ? ' checked' : '') + '>ใช้งานอยู่ (เอาออก = ปิดบัญชีนี้ เห็นอะไรไม่ได้อีก)</label>';
+        '<label class="check"><input type="checkbox" name="active"' + (m.active ? ' checked' : '') + '>ใช้งานอยู่ (เอาออก = ปิดบัญชีนี้ เห็นอะไรไม่ได้อีก)</label>' +
+        '<p class="sub-head">หน้าตาแอปของ' + esc(m.name) + '</p>' +
+        '<label class="check"><input type="checkbox" name="big"' + (m.big ? ' checked' : '') + '>ตัวหนังสือใหญ่</label>' +
+        '<label class="check"><input type="checkbox" name="simple"' + (m.simple ? ' checked' : '') + '>หน้าแรกแบบง่าย (ปุ่มใหญ่ + ปุ่มโทรหา)</label>' +
+        '<p class="hint">ตั้งให้ก่อนส่งรหัสเชิญได้ เปิดแอปครั้งแรกก็ใช้ง่ายเลย เจ้าตัวเปลี่ยนเองได้ในหน้า "ฉัน"</p>';
     } else {
       b += '<p class="hint">ใส่ชื่อคนที่ยังไม่มีบัญชีไว้ก่อนได้ พอเขาสมัคร ค่อยผูกบัญชีให้ตอนรับเข้าบ้าน</p>';
     }
@@ -1855,8 +2017,10 @@
         e.preventDefault();
         var err = f.querySelector('.err');
         busy(f.querySelector('[type=submit]'), async function () {
-          if (m) await S.api.setMember(m.id, f.name.value, f.role.value, f.active.checked);
-          else await S.api.addPerson(f.name.value);
+          if (m) {
+            await S.api.setMember(m.id, f.name.value, f.role.value, f.active.checked);
+            if (f.big.checked !== !!m.big || f.simple.checked !== !!m.simple) await S.api.lookSet({ big: f.big.checked, simple: f.simple.checked }, m.id);
+          } else await S.api.addPerson(f.name.value);
           closeSheet(); await load(); render(); toast('บันทึกแล้ว');
         }).catch(function (x) { err.textContent = G.FamData.thaiError(x); });
       });
@@ -2045,6 +2209,7 @@
       case 'month-img': return monthSheet(id);
       case 'debt-close': return closeDebt(id, btn);
       case 'pay-set': return paySheet();
+      case 'phone-set': return phoneSheet();
       case 'pay-qr': return qrSheet(id);
       case 'push-on': return busy(btn, async function () { await pushOn(); await load(); render(); toast('เปิดแจ้งเตือนในเครื่องนี้แล้ว'); });
       case 'push-off':
@@ -2070,6 +2235,20 @@
     e.preventDefault();
     if (btn.classList.contains('line') && e.target.closest('button') && e.target.closest('button') !== btn) return;
     quiet(Promise.resolve(act(btn)));
+  });
+  // ติ๊กหน้าตาแอปของตัวเอง (ตัวหนังสือใหญ่ / หน้าแรกแบบง่าย) — วาดหน้าใหม่ทันทีให้เห็นผล
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t.matches || !t.matches('[data-look]')) return;
+    var k = t.dataset.look, p = {}, on = t.checked;
+    p[k] = on; t.disabled = true;
+    S.api.lookSet(p).then(function () {
+      me()[k === 'big' ? 'big_text' : 'simple_home'] = on;
+      render();
+      var box = $('[data-look="' + k + '"]'); if (box) box.focus();
+      toast(k === 'big' ? (on ? 'ตัวหนังสือใหญ่ขึ้นแล้ว' : 'กลับเป็นตัวหนังสือปกติแล้ว')
+        : (on ? 'เปิดหน้าแรกแบบง่ายแล้ว กด "บ้าน" เพื่อดู' : 'กลับเป็นหน้าแรกแบบเต็มแล้ว'));
+    }).catch(function (x) { t.checked = !on; t.disabled = false; toast(G.FamData.thaiError(x), true); });
   });
   // ติ๊กเปิด / ปิดแจ้งเตือนแต่ละเรื่อง
   document.addEventListener('change', function (e) {
@@ -2122,6 +2301,7 @@
     var cfg = G.FAMILY_CONFIG || {};
     var demo = /[?&]demo\b/.test(location.search) || !cfg.url || !cfg.anonKey;
     S.demo = demo;
+    try { if (localStorage.getItem(keyOf('big')) === '1') document.documentElement.classList.add('big'); } catch (e) { /* ไม่เป็นไร */ }
     S.lock = G.FamLock(demo ? 'fam:demo:' : 'fam:');
     swStart();
     var code = takeInvite();

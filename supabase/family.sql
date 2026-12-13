@@ -26,6 +26,11 @@ create table if not exists public.members (
   active  boolean not null default true,
   at      timestamptz not null default now()
 );
+-- หน้าตาแอป (C6): ตั้งเองได้ ผู้ดูแลตั้งให้คนในบ้านได้ (เช่น แม่)
+-- เบอร์โทร: เจ้าตัวใส่เองเท่านั้น คนในบ้านที่ใช้งานอยู่เห็น ไว้กดโทรจากหน้าแรกแบบง่าย
+alter table public.members add column if not exists big_text    boolean not null default false;
+alter table public.members add column if not exists simple_home boolean not null default false;
+alter table public.members add column if not exists phone       text constraint members_phone_ok check (phone ~ '^0[0-9]{8,9}$');
 
 create table if not exists public.join_requests (
   user_id uuid primary key,
@@ -164,7 +169,10 @@ language sql stable security definer set search_path = '' as $$
     'members', case when exists (select 1 from me where active) then (
         select coalesce(jsonb_agg(jsonb_build_object(
           'id', m.id, 'name', m.name, 'role', m.role, 'active', m.active, 'linked', m.user_id is not null,
+          'phone', case when m.active then m.phone end,
           'email', case when (select role from me) = 'admin' then m.email end,
+          'big', case when (select role from me) = 'admin' then m.big_text end,
+          'simple', case when (select role from me) = 'admin' then m.simple_home end,
           'invite_until', case when (select role from me) = 'admin' then
             (select i.expires_at from public.invites i where i.member_id = m.id and i.expires_at > now()) end) order by m.at), '[]'::jsonb)
         from public.members m)
@@ -275,6 +283,37 @@ begin
   if private.my_mid() is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
   if v_name = '' then raise exception 'ใส่ชื่อก่อน' using errcode = 'P0001'; end if;
   update public.members set name = v_name where id = private.my_mid();
+end $$;
+
+-- ── หน้าตาแอป + เบอร์โทร ──────────────────────────────────────────────────────────
+-- p: {big?: bool, simple?: bool, phone?: text}  (ไม่ส่งคีย์ไหน = ไม่เปลี่ยนค่านั้น · phone ว่าง = ลบเบอร์)
+-- p_member ว่าง = ของตัวเอง · ใส่ = ผู้ดูแลตั้งหน้าตาให้คนในบ้าน (เปลี่ยนเบอร์โทรให้คนอื่นไม่ได้)
+create or replace function public.fam_look_set(p jsonb, p_member uuid default null) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_me uuid := private.my_mid();
+  v_id uuid := coalesce(p_member, private.my_mid());
+  v_phone text;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if p is null or jsonb_typeof(p) <> 'object' then raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001'; end if;
+  if v_id <> v_me then
+    if not private.is_admin() then raise exception 'เฉพาะผู้ดูแล' using errcode = 'P0001'; end if;
+    if p ? 'phone' then raise exception 'เบอร์โทรต้องให้เจ้าตัวใส่เอง' using errcode = 'P0001'; end if;
+  end if;
+  if p ? 'phone' then
+    v_phone := regexp_replace(coalesce(p ->> 'phone', ''), '[^0-9]', '', 'g');
+    if v_phone = '' then v_phone := null;
+    elsif v_phone !~ '^0[0-9]{8,9}$' then
+      raise exception 'เบอร์โทรต้องมี 9–10 หลัก ขึ้นต้นด้วย 0' using errcode = 'P0001';
+    end if;
+  end if;
+  update public.members set
+    big_text    = coalesce((p ->> 'big')::boolean, big_text),
+    simple_home = coalesce((p ->> 'simple')::boolean, simple_home),
+    phone       = case when p ? 'phone' then v_phone else phone end
+  where id = v_id;
+  if not found then raise exception 'ไม่พบชื่อนี้ในบ้าน' using errcode = 'P0001'; end if;
 end $$;
 
 -- ── หนี้: สร้าง / แก้ ────────────────────────────────────────────────────────────
@@ -514,14 +553,14 @@ grant execute on function public.fam_invite_peek(text) to anon, authenticated;
 revoke execute on function
   public.fam_me(), public.fam_claim_first(text), public.fam_request(text),
   public.fam_approve(uuid, uuid, text), public.fam_reject(uuid), public.fam_add_person(text),
-  public.fam_member_set(uuid, text, text, boolean), public.fam_set_my_name(text),
+  public.fam_member_set(uuid, text, text, boolean), public.fam_set_my_name(text), public.fam_look_set(jsonb, uuid),
   public.fam_debt_save(jsonb), public.fam_debt_delete(uuid),
   public.fam_entry_save(jsonb), public.fam_entry_delete(uuid), public.fam_entry_ok(uuid, boolean)
   from public, anon;
 grant execute on function
   public.fam_me(), public.fam_claim_first(text), public.fam_request(text),
   public.fam_approve(uuid, uuid, text), public.fam_reject(uuid), public.fam_add_person(text),
-  public.fam_member_set(uuid, text, text, boolean), public.fam_set_my_name(text),
+  public.fam_member_set(uuid, text, text, boolean), public.fam_set_my_name(text), public.fam_look_set(jsonb, uuid),
   public.fam_debt_save(jsonb), public.fam_debt_delete(uuid),
   public.fam_entry_save(jsonb), public.fam_entry_delete(uuid), public.fam_entry_ok(uuid, boolean)
   to authenticated;
