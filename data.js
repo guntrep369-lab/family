@@ -124,6 +124,21 @@
         return r.data.signedUrl;
       },
       async removeSlips(paths) { if (paths && paths.length) await slips().remove(paths); },
+      // ตำแหน่ง
+      locMe: function () { return rpc('fam_loc_me'); },
+      locList: function () { return rpc('fam_loc_list'); },
+      locShare: function (p) { return rpc('fam_loc_share', { p: p }); },
+      locUpdate: function (p) { return rpc('fam_loc_update', { p: p }); },
+      locPing: function (to) { return rpc('fam_loc_ping', { p_to: to }); },
+      placeSave: function (p) { return rpc('fam_place_save', { p: p }); },
+      placeDelete: function (id) { return rpc('fam_place_delete', { p_id: id }); },
+      // แจ้งเตือน
+      pushKey: function () { return rpc('fam_push_key'); },
+      pushStatus: function () { return rpc('fam_push_status'); },
+      pushSave: function (p) { return rpc('fam_push_save', { p: p }); },
+      pushDelete: function (endpoint) { return rpc('fam_push_delete', { p_endpoint: endpoint }); },
+      prefsSet: function (p) { return rpc('fam_prefs_set', { p: p }); },
+      pushTest: function () { return rpc('fam_push_test'); },
     };
   }
 
@@ -408,7 +423,192 @@
       },
       slipUrl: function (path) { return D.slips[path] ? wait(D.slips[path]) : no('ไม่พบรูปนี้'); },
       removeSlips: function (paths) { (paths || []).forEach(function (p) { delete D.slips[p]; }); save(); return wait(); },
+
+      // ── ตำแหน่ง (กฎเดียวกับ fam_loc_* ในฐานข้อมูล) ──
+      locMe: function () {
+        var me = mid();
+        if (!me) return wait(null);
+        var L = loc(), s = L.share[me] || {}, p = L.pos[me];
+        return wait(copy({
+          sharing: !!s.sharing,
+          paused_until: s.paused_until && s.paused_until > iso() ? s.paused_until : null,
+          viewers: L.viewers.filter(function (v) { return v.member_id === me && active(v.viewer_id); })
+            .map(function (v) { return { id: v.viewer_id, seen_at: v.seen_at || null }; }),
+          loc: p ? Object.assign({}, p, { place: placeOf(me, p.lat, p.lng) }) : null,
+          places: L.places.filter(function (x) { return x.owner_id === me; }),
+          pings: pingsFor(me),
+        }));
+      },
+      locList: function () {
+        var me = mid();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        var L = loc(), now = iso();
+        L.viewers.forEach(function (v) { if (v.viewer_id === me && locOn(v.member_id)) v.seen_at = now; });
+        save();
+        var others = D.members.filter(function (m) { return m.id !== me && m.active && m.user_id; });
+        return wait(copy({
+          people: others.filter(function (m) { return canSee(m.id, me); }).map(function (m) {
+            var p = L.pos[m.id] || {};
+            return { id: m.id, lat: p.lat, lng: p.lng, acc: p.acc, at: p.at, status: p.status, status_at: p.status_at,
+              place: p.lat != null ? placeOf(m.id, p.lat, p.lng) : null };
+          }),
+          others: others.filter(function (m) { return !canSee(m.id, me); }).map(function (m) { return m.id; }),
+        }));
+      },
+      locShare: function (p) {
+        var me = mid();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        var L = loc(), s = L.share[me] = L.share[me] || { sharing: false, paused_until: null };
+        if (p.viewers) {
+          var ok = p.viewers.filter(function (id) { return id !== me && D.members.some(function (m) { return m.id === id && m.active && m.user_id; }); });
+          var keep = L.viewers.filter(function (v) { return v.member_id !== me || ok.indexOf(v.viewer_id) >= 0; });
+          ok.forEach(function (id) { if (!keep.some(function (v) { return v.member_id === me && v.viewer_id === id; })) keep.push({ member_id: me, viewer_id: id, seen_at: null }); });
+          L.viewers = keep;
+        }
+        if ('sharing' in p) { s.sharing = !!p.sharing; s.paused_until = null; if (!s.sharing) delete L.pos[me]; }
+        if ('pause_minutes' in p) {
+          var mins = Math.min(Math.max(+p.pause_minutes || 0, 0), 1440);
+          s.paused_until = mins ? new Date(Date.now() + mins * 60000).toISOString() : null;
+          if (mins) delete L.pos[me];
+        }
+        save(); return wait();
+      },
+      locUpdate: function (p) {
+        var me = mid();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!locOn(me)) return no('ยังไม่ได้เปิดแชร์ตำแหน่ง');
+        if (!(Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180)) return no('ตำแหน่งไม่ถูกต้อง');
+        var L = loc(), prev = L.pos[me], now = Date.now(), told = 0;
+        if (prev && !p.status && !p.reply && now - Date.parse(prev.at) < 10000) return wait({ saved: false, told: 0 });
+        var fresh = p.status && !(prev && prev.status === p.status && now - Date.parse(prev.status_at) < 120000);
+        L.pos[me] = { lat: +p.lat, lng: +p.lng, acc: p.acc == null ? null : Math.min(+p.acc, 100000), at: iso(),
+          status: p.status || (prev && prev.status) || null, status_at: p.status ? iso() : (prev && prev.status_at) || null };
+        if (fresh) told += L.viewers.filter(function (v) { return v.member_id === me && active(v.viewer_id); }).length;
+        if (p.reply) {
+          var asked = {};
+          L.pings.forEach(function (x) {
+            if (x.to_id === me && !x.answered_at && now - Date.parse(x.at) < 7200000 && canSee(me, x.from_id)) asked[x.from_id] = 1;
+            if (x.to_id === me && !x.answered_at) x.answered_at = iso();
+          });
+          told += Object.keys(asked).length;
+        }
+        save(); return wait({ saved: true, told: told });
+      },
+      locPing: function (to) {
+        var me = mid();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!to || to === me || !D.members.some(function (m) { return m.id === to && m.active && m.user_id; })) return no('ขอตำแหน่งคนนี้ไม่ได้');
+        var L = loc();
+        if (L.pings.some(function (x) { return x.from_id === me && x.to_id === to && Date.now() - Date.parse(x.at) < 300000; })) return no('เพิ่งขอไป รอสัก 5 นาทีค่อยขออีกครั้ง');
+        L.pings.push({ from_id: me, to_id: to, at: iso(), answered_at: null });
+        save(); return wait();
+      },
+      placeSave: function (p) {
+        var me = mid(), name = clean(p.name, 30), r = p.radius == null || p.radius === '' ? 200 : +p.radius;
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!name) return no('ตั้งชื่อที่ก่อน เช่น บ้าน');
+        if (!(r >= 50 && r <= 2000)) return no('รัศมีต้องอยู่ระหว่าง 50–2,000 เมตร');
+        var L = loc(), x;
+        if (p.id) {
+          x = L.places.find(function (y) { return y.id === p.id && y.owner_id === me; });
+          if (!x) return no('ไม่พบที่นี้');
+        } else {
+          if (p.lat == null) return no('ยังไม่มีตำแหน่ง');
+          if (L.places.filter(function (y) { return y.owner_id === me; }).length >= 20) return no('มีที่ประจำครบ 20 ที่แล้ว');
+          x = { id: uuid(), owner_id: me, at: iso() }; L.places.push(x);
+        }
+        x.name = name; x.radius = r;
+        if (p.lat != null) { x.lat = +p.lat; x.lng = +p.lng; }
+        save(); return wait(x.id);
+      },
+      placeDelete: function (id) {
+        var L = loc(), n = L.places.length, me = mid();
+        L.places = L.places.filter(function (y) { return !(y.id === id && y.owner_id === me); });
+        if (L.places.length === n) return no('ไม่พบที่นี้');
+        save(); return wait();
+      },
+      // ── แจ้งเตือน (โหมดทดลองไม่ส่งจริง) ──
+      pushKey: function () { return wait('demo'); },
+      pushStatus: function () {
+        var me = mid(), L = loc(), pr = L.prefs[me] || {};
+        return wait(me ? { ready: true, devices: L.subs[me] ? 1 : 0, debt: pr.debt !== false, loc: pr.loc !== false } : null);
+      },
+      pushSave: function () { loc().subs[mid()] = 1; save(); return wait(); },
+      pushDelete: function () { delete loc().subs[mid()]; save(); return wait(); },
+      prefsSet: function (p) {
+        var L = loc(), me = mid(), pr = L.prefs[me] = L.prefs[me] || {};
+        if ('debt' in p) pr.debt = !!p.debt;
+        if ('loc' in p) pr.loc = !!p.loc;
+        save(); return wait();
+      },
+      pushTest: function () { return wait(!!loc().subs[mid()]); },
     };
+
+    function iso() { return new Date().toISOString(); }
+    function active(id) { return D.members.some(function (m) { return m.id === id && m.active; }); }
+    function loc() {
+      if (!D.loc) { D.loc = locSeed(D); save(); }
+      var L = D.loc, me = mid(), cut = Date.now() - 3 * 3600000;
+      // คนในบ้านจำลองยังแชร์อยู่ — ตำแหน่งเก่าเกิน 3 ชม. ทำให้ดูเหมือนเพิ่งส่ง (ให้โหมดทดลองไม่ว่าง)
+      Object.keys(L.pos).forEach(function (id) {
+        if (id !== me && Date.parse(L.pos[id].at) < cut) L.pos[id].at = new Date(Date.now() - (4 + Math.random() * 20) * 60000).toISOString();
+      });
+      return L;
+    }
+    function locOn(id) {
+      var s = D.loc.share[id], m = D.members.find(function (x) { return x.id === id; });
+      return !!(s && s.sharing && m && m.active && m.user_id && (!s.paused_until || s.paused_until <= iso()));
+    }
+    function canSee(owner, viewer) {
+      return locOn(owner) && active(viewer) && D.loc.viewers.some(function (v) { return v.member_id === owner && v.viewer_id === viewer; });
+    }
+    function placeOf(owner, lat, lng) {
+      var best = null, bd = Infinity;
+      D.loc.places.forEach(function (x) {
+        if (x.owner_id !== owner) return;
+        var d = distM(x.lat, x.lng, lat, lng);
+        if (d <= x.radius && d < bd) { bd = d; best = x.name; }
+      });
+      return best;
+    }
+    function pingsFor(me) {
+      var by = {}, now = Date.now();
+      D.loc.pings.forEach(function (x) {
+        if (x.to_id !== me || x.answered_at || now - Date.parse(x.at) > 7200000 || !active(x.from_id)) return;
+        if (!by[x.from_id] || by[x.from_id] < x.at) by[x.from_id] = x.at;
+      });
+      return Object.keys(by).sort(function (a, b) { return by[a] < by[b] ? 1 : -1; }).map(function (f) {
+        return { from: f, at: by[f], viewer: D.loc.viewers.some(function (v) { return v.member_id === me && v.viewer_id === f; }) };
+      });
+    }
+  }
+
+  // ระยะทางเป็นเมตร (สูตรเดียวกับ private.dist_m)
+  function distM(lat1, lng1, lat2, lng2) {
+    var r = Math.PI / 180, a = Math.sin((lat2 - lat1) * r / 2), b = Math.sin((lng2 - lng1) * r / 2);
+    return 12742000 * Math.asin(Math.min(1, Math.sqrt(a * a + Math.cos(lat1 * r) * Math.cos(lat2 * r) * b * b)));
+  }
+
+  // ข้อมูลตำแหน่งตั้งต้นของโหมดทดลอง: แม่อยู่บ้าน · น้องเบียร์กำลังเดินทาง · เรายังไม่แชร์ · น้องเบียร์ขอตำแหน่งเรา
+  function locSeed(D) {
+    var ms = D.members, me = ms[0] && ms[0].id, mom = ms[1] && ms[1].id, sis = ms[2] && ms[2].id;
+    var ago = function (min) { return new Date(Date.now() - min * 60000).toISOString(); };
+    var L = { share: {}, viewers: [], pos: {}, places: [], pings: [], prefs: {}, subs: {} };
+    if (mom) {
+      L.share[mom] = { sharing: true, paused_until: null };
+      L.pos[mom] = { lat: 13.76512, lng: 100.64705, acc: 18, at: ago(6), status: 'arrive', status_at: ago(95) };
+      L.places.push({ id: uuid(), owner_id: mom, name: 'บ้าน', lat: 13.76530, lng: 100.64690, radius: 200, at: ago(9000) });
+      [me, sis].forEach(function (v) { if (v) L.viewers.push({ member_id: mom, viewer_id: v, seen_at: ago(40) }); });
+    }
+    if (sis) {
+      L.share[sis] = { sharing: true, paused_until: null };
+      L.pos[sis] = { lat: 13.72795, lng: 100.52405, acc: 35, at: ago(3), status: 'leave', status_at: ago(24) };
+      L.places.push({ id: uuid(), owner_id: sis, name: 'ที่ทำงาน', lat: 13.7240, lng: 100.5290, radius: 250, at: ago(9000) });
+      [me, mom].forEach(function (v) { if (v) L.viewers.push({ member_id: sis, viewer_id: v, seen_at: ago(12) }); });
+      if (me) L.pings.push({ from_id: sis, to_id: me, at: ago(7), answered_at: null });
+    }
+    if (me) L.places.push({ id: uuid(), owner_id: me, name: 'บ้าน', lat: 13.76530, lng: 100.64690, radius: 200, at: ago(9000) });
+    return L;
   }
 
   G.FamData = { supa: supa, demo: demo, thaiError: thaiError };

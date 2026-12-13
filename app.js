@@ -1,10 +1,11 @@
 /* app.js — หน้าจอของแอป "บ้านเรา"
- * หน้า: #home บ้าน · #debts สมุดหนี้ · #debt/<id> หนี้ก้อนเดียว · #me ฉัน
+ * หน้า: #home บ้าน · #debts สมุดหนี้ · #debt/<id> หนี้ก้อนเดียว · #loc ตำแหน่ง · #me ฉัน
  */
 (function (G) {
   'use strict';
 
-  var S = { api: null, sess: null, info: null, debts: [], stamped: null, install: null, pin: null, lock: null };
+  var S = { api: null, sess: null, info: null, debts: [], stamped: null, install: null, pin: null, lock: null,
+    loc: null, geo: {}, push: null, pushDev: false };
   var $ = function (s, el) { return (el || document).querySelector(s); };
   var app = $('#app'), sheet = $('#sheet'), toastEl = $('#toast');
 
@@ -51,6 +52,15 @@
     del: '<path d="M9 5h11v14H9l-6-7z"/><path d="m12.5 9.5 5 5M17.5 9.5l-5 5"/>',
     share: '<path d="M12 15V3M7.5 7.5 12 3l4.5 4.5"/><path d="M5 12v8h14v-8"/>',
     copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
+    pin: '<path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/>',
+    bell: '<path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>',
+    go: '<path d="M4 12h13"/><path d="m12 6 6 6-6 6"/>',
+    flag: '<path d="M6 21V4"/><path d="M6 4h11l-2.5 4L17 12H6"/>',
+    pause: '<rect x="7" y="5" width="3" height="14" rx="1"/><rect x="14" y="5" width="3" height="14" rx="1"/>',
+    locate: '<circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/>',
+    refresh: '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4v4.5H15"/>',
+    ext: '<path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+    ask: '<path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9.2 9.2 0 0 0 0 13M18.5 5.5a9.2 9.2 0 0 1 0 13"/><circle cx="12" cy="12" r="1.8"/>',
   };
   function icon(n, cls) {
     return '<svg class="' + (cls || '') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + IC[n] + '</svg>';
@@ -140,7 +150,18 @@
     S.sess = await S.api.session();
     S.info = S.sess ? await S.api.me() : null;
     if (S.info && S.info.me && S.lock.unlocked()) localStorage.setItem(whoKey(), S.info.me.name);
-    S.debts = S.info && S.info.me && S.info.me.active ? await S.api.debts() : [];
+    var on = S.info && S.info.me && S.info.me.active;
+    var r = await Promise.all([
+      on ? S.api.debts() : [],
+      on ? Promise.all([S.api.locMe(), S.api.locList()]).catch(function () { return null; }) : null,
+      on ? S.api.pushStatus().catch(function () { return null; }) : null,
+      on ? pushDevice().catch(function () { return null; }) : null,
+    ]);
+    S.debts = r[0];
+    S.loc = r[1] ? { me: r[1][0], list: r[1][1] } : null;
+    S.push = r[2];
+    S.pushDev = !!r[3];
+    if (r[3] && r[3].endpoint && !S.pushSynced) { S.pushSynced = true; quiet(pushRemember(r[3])); }
   }
   async function reload() {
     try { await load(); } catch (e) { toast(G.FamData.thaiError(e), true); }
@@ -151,7 +172,7 @@
   function route() {
     var h = location.hash.replace(/^#/, '');
     if (/^debt\//.test(h)) return { tab: 'debts', page: 'debt', id: h.slice(5) };
-    if (h === 'debts' || h === 'me') return { tab: h, page: h };
+    if (h === 'debts' || h === 'me' || h === 'loc') return { tab: h, page: h };
     return { tab: 'home', page: 'home' };
   }
 
@@ -165,22 +186,25 @@
     if (r.page === 'debt') html = pageDebt(r.id);
     else if (r.page === 'debts') html = pageDebts();
     else if (r.page === 'me') html = pageMe();
+    else if (r.page === 'loc') html = pageLoc();
     else html = pageHome();
-    var badge = todos().filter(function (x) { return x.t === 'ok'; }).length;
+    var badge = todos().filter(function (x) { return x.t === 'ok'; }).length, asks = pings().length;
     app.innerHTML =
       '<div class="shell">' +
       (S.api.demo ? '<div class="demo-bar">โหมดทดลอง ข้อมูลอยู่ในเครื่องนี้เท่านั้น</div>' : '') +
       '<main class="main">' + html + '</main>' +
       '<nav class="tabs" aria-label="เมนูหลัก">' +
-      [['home', 'บ้าน', 'home'], ['debts', 'สมุดหนี้', 'book'], ['me', 'ฉัน', 'user']].map(function (t) {
+      [['home', 'บ้าน', 'home'], ['debts', 'สมุดหนี้', 'book'], ['loc', 'ตำแหน่ง', 'pin'], ['me', 'ฉัน', 'user']].map(function (t) {
         var on = r.tab === t[0];
-        var dot = t[0] === 'home' && badge;
+        var dot = t[0] === 'home' ? badge : t[0] === 'loc' ? asks : 0;
         return '<a class="tab' + (on ? ' on' : '') + '" href="#' + t[0] + '"' + (on ? ' aria-current="page"' : '') +
-          ' aria-label="' + t[1] + (dot ? ' (รอยืนยัน ' + badge + ')' : '') + '">' +
+          ' aria-label="' + t[1] + (dot ? (t[0] === 'loc' ? ' (มีคนขอตำแหน่ง ' : ' (รอยืนยัน ') + dot + ')' : '') + '">' +
           icon(t[2]) + '<span>' + t[1] + '</span>' +
-          (dot ? '<span class="dot" aria-hidden="true">' + badge + '</span>' : '') + '</a>';
+          (dot ? '<span class="dot" aria-hidden="true">' + dot + '</span>' : '') + '</a>';
       }).join('') +
       '</nav></div>';
+    if (r.page === 'loc') mountMap();
+    geoSync(); pollSync();
     if (S.stamped) {
       var st = app.querySelector('[data-stamp="' + S.stamped + '"]');
       if (st) st.classList.add('new');
@@ -195,9 +219,12 @@
   async function leave(msg) { // ออกจากเครื่องนี้ แล้วกลับหน้าแรก
     closeSheet();
     S.leaving = true;
+    await pushForget();
     try { await S.api.signOut(); } finally { S.leaving = false; }
-    S.lock.wipe(); localStorage.removeItem(whoKey());
-    S.sess = null; S.info = null; S.debts = [];
+    S.lock.wipe(); localStorage.removeItem(whoKey()); localStorage.removeItem(geoKey());
+    S.sess = null; S.info = null; S.debts = []; S.loc = null; S.geo = {}; S.push = null; S.pushDev = false; S.pushSynced = false;
+    geoSync(); pollSync();
+    if (S.map) { S.map.remove(); S.map = null; S.mapEl = null; }
     if (location.hash) history.replaceState(null, '', location.pathname + location.search);
     paintStart(msg);
   }
@@ -430,8 +457,9 @@
     S.debts.forEach(function (x) { if (x.closed) return; var b = Math.max(0, calc(x).bal); if (side(x).iBorrow) owe += b; else owed += b; });
     var h = '<header class="hello"><h1>สวัสดี ' + esc(m.name) + '</h1>' +
       '<p class="muted">' + d.toLocaleDateString('th-TH', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) + '</p></header>';
-    if (list.length) {
-      h += '<section class="page"><div class="page-head"><h2>ต้องทำ</h2></div><ul class="todo">' + list.map(function (x) {
+    var asks = pings();
+    if (list.length || asks.length) {
+      h += '<section class="page"><div class="page-head"><h2>ต้องทำ</h2></div><ul class="todo">' + asks.map(askItem).join('') + list.map(function (x) {
         if (x.t === 'ok') {
           return '<li><div class="what"><b>' + esc(who(x.e.created_by)) + '</b>จดว่า' + (x.e.kind === 'repay' ? 'คืนเงิน' : 'ให้ยืมเพิ่ม') +
             ' <b class="num">' + money(x.e.amount) + '</b> บาท<br><span class="muted small">' + esc(x.v.head) + ' · ' + dShort(x.e.on_date) + '</span></div>' +
@@ -447,6 +475,8 @@
       '<span class="muted small">' + (!S.debts.length ? 'ยังไม่ได้จด'
         : [owe ? 'เราค้างรวม ' + money(owe) + ' บาท' : '', owed ? 'คนในบ้านค้างเรา ' + money(owed) + ' บาท' : ''].filter(Boolean).join('<br>') || 'ไม่มียอดค้าง') +
       '</span></span>' + icon('chev', 'chev') + '</a>' +
+      '<a class="mod" href="#loc"><span class="mod-icon">' + icon('pin') + '</span><span class="mod-body"><b>ตำแหน่ง</b>' +
+      '<span class="muted small">' + locSummary() + '</span></span>' + icon('chev', 'chev') + '</a>' +
       '</section>';
     return h;
   }
@@ -554,6 +584,7 @@
       '<span class="who"><b>' + esc(m.name) + '</b>' + (admin ? '<span class="chip">ผู้ดูแล</span>' : '') + '<br><span class="muted small">' + (S.sess.email ? esc(S.sess.email) : 'เข้าด้วยรหัสเชิญ') + '</span></span>' +
       '<button class="btn small" data-act="my-name">เปลี่ยนชื่อ</button></li></ul>' +
       '<div class="pin-row">' + icon('lock') + '<span>เปิดแอปด้วยรหัส 6 หลัก</span><button class="btn small" data-act="pin-change">เปลี่ยนรหัส</button></div></section>';
+    h += pushSection();
 
     if (admin && i.requests.length) {
       h += '<section class="page"><div class="page-head"><h2>ขอเข้าบ้าน</h2></div><ul class="people">' + i.requests.map(function (r) {
@@ -592,6 +623,512 @@
         '</div><button class="btn small quiet" style="margin-top:10px" data-act="demo-reset">ล้างข้อมูลทดลอง</button></section>';
     }
     h += '<button class="btn wide" data-act="logout">ออกจากระบบ</button>';
+    return h;
+  }
+
+  /* ── ตำแหน่ง ───────────────────────────────────────────────────────────────
+   * แชร์ให้ใครเห็น เจ้าของเลือกเองทีละคน (ผู้ดูแลก็ไม่เห็นเอง) · ส่งตำแหน่งเฉพาะตอนเปิดแอปอยู่
+   * (มือถือไม่ยอมให้เว็บแอปส่งตอนปิด) · ขอตำแหน่ง = อีกฝ่ายได้แจ้งเตือน แตะครั้งเดียวส่งกลับ
+   * ปิด / หยุดชั่วคราว = ตำแหน่งถูกลบทันที · เก็บแค่จุดล่าสุด ไม่เก็บเส้นทาง */
+  var BKK = [13.7563, 100.5018];
+  var LEAF = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/';
+  var LEAF_SRI = {
+    css: 'sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H',
+    js: 'sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH',
+  };
+
+  function locMe() { return (S.loc && S.loc.me) || { sharing: false, viewers: [], places: [], pings: [], loc: null }; }
+  function locList() { return (S.loc && S.loc.list) || { people: [], others: [] }; }
+  function sharingNow() { var l = locMe(); return !!(l.sharing && !l.paused_until); }
+  function keyOf(k) { return (S.demo ? 'fam:demo:' : 'fam:') + k; }
+  function geoKey() { return keyOf('geo'); }          // เครื่องนี้ยอมส่งตำแหน่งแล้ว
+  function geoOk() { return localStorage.getItem(geoKey()) === '1'; }
+  function skipKey() { return keyOf('ping-skip'); }   // คำขอที่กด "ไม่ใช่ตอนนี้"
+  function skipMap() { try { return JSON.parse(localStorage.getItem(skipKey()) || '{}') || {}; } catch (e) { return {}; } }
+  function pings() {
+    var sk = skipMap();
+    return (locMe().pings || []).filter(function (p) { return !(sk[p.from] && sk[p.from] >= p.at); });
+  }
+  function distM(lat1, lng1, lat2, lng2) {
+    var r = Math.PI / 180, a = Math.sin((lat2 - lat1) * r / 2), b = Math.sin((lng2 - lng1) * r / 2);
+    return 12742000 * Math.asin(Math.min(1, Math.sqrt(a * a + Math.cos(lat1 * r) * Math.cos(lat2 * r) * b * b)));
+  }
+  function ago(t) {
+    var s = (Date.now() - Date.parse(t)) / 1000;
+    if (s < 60) return 'เมื่อสักครู่';
+    if (s < 3600) return Math.floor(s / 60) + ' นาทีที่แล้ว';
+    if (s < 86400) return Math.floor(s / 3600) + ' ชม.ที่แล้ว';
+    return dShort(new Date(t).toISOString().slice(0, 10));
+  }
+  function hm(t) { return t ? new Date(t).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' }) + ' น.' : ''; }
+  function fmtM(m) { return m >= 1000 ? NF.format(Math.round(m / 100) / 10) + ' กม.' : Math.round(m) + ' ม.'; }
+  function gmaps(lat, lng) { return 'https://www.google.com/maps/search/?api=1&query=' + (+lat).toFixed(6) + ',' + (+lng).toFixed(6); }
+  function names(ids) { return ids.map(function (id) { return member(id).name; }).join(', '); }
+  function atPlace(name) { return /^ที่/.test(name) ? 'อยู่' + name : 'อยู่ที่' + name; }
+  function myPlaceAt(lat, lng) {
+    var best = null, bd = Infinity;
+    (locMe().places || []).forEach(function (p) { var d = distM(p.lat, p.lng, lat, lng); if (d <= p.radius && d < bd) { bd = d; best = p.name; } });
+    return best;
+  }
+
+  // คำอธิบายสั้น ๆ ของตำแหน่งคนหนึ่ง: หัว (อยู่ที่บ้าน / กำลังเดินทาง) + บรรทัดรอง (อัปเดตเมื่อไร)
+  function locText(p) {
+    if (!p || p.lat == null) return { head: 'ยังไม่ได้ส่งตำแหน่ง', sub: 'แชร์ไว้แล้ว จะขึ้นเมื่อเปิดแอป', old: true };
+    var rec = p.status && p.status_at && Date.now() - Date.parse(p.status_at) < 6 * 3600000 ? p.status : null;
+    var head = p.place ? atPlace(p.place) : rec === 'leave' ? 'กำลังเดินทาง' : 'ตำแหน่งล่าสุด';
+    var bits = ['อัปเดต ' + ago(p.at)];
+    if (rec) bits.push((rec === 'leave' ? 'ออกเดินทาง ' : 'ถึงแล้ว ') + hm(p.status_at));
+    if (p.acc > 150) bits.push('คลาดเคลื่อน ~' + fmtM(p.acc));
+    return { head: head, sub: bits.join(' · '), old: Date.now() - Date.parse(p.at) > 30 * 60000 };
+  }
+
+  function locSummary() {
+    if (!S.loc) return 'ดูว่าคนในบ้านอยู่ไหน';
+    var l = locMe(), n = (locList().people || []).filter(function (p) { return p.lat != null; }).length;
+    return [l.sharing ? (l.paused_until ? 'หยุดแชร์ชั่วคราว' : 'แชร์ให้ ' + (l.viewers || []).length + ' คน') : 'ปิดแชร์อยู่',
+      n ? 'เห็นตำแหน่ง ' + n + ' คน' : ''].filter(Boolean).join(' · ');
+  }
+
+  function askItem(p) {
+    return '<li><div class="what"><b>' + esc(member(p.from).name) + '</b>ขอดูตำแหน่งของคุณ<br><span class="muted small">' + ago(p.at) + '</span></div>' +
+      '<button class="btn small primary" data-act="loc-reply" data-id="' + p.from + '">' + icon('locate') + 'ส่งให้</button></li>';
+  }
+
+  async function locLoad() {
+    var r = await Promise.all([S.api.locMe(), S.api.locList()]);
+    S.loc = { me: r[0], list: r[1] };
+  }
+
+  function pageLoc() {
+    var h = '<div class="page-head"><h1>ตำแหน่ง</h1>' +
+      '<button class="btn small quiet" data-act="loc-refresh">' + icon('refresh') + 'โหลดใหม่</button></div>';
+    if (!S.loc) {
+      return h + '<section class="page empty"><h2>เปิดตำแหน่งไม่ได้</h2><p>ต่อเน็ตไม่ได้ หรือระบบตำแหน่งยังไม่พร้อม</p>' +
+        '<button class="btn primary" data-act="loc-refresh">ลองใหม่</button></section>';
+    }
+    return h + '<div class="map-wrap"><div id="map-slot" class="map map-wait"><p>กำลังโหลดแผนที่…</p></div>' +
+      '<button class="btn small map-fit" data-act="loc-fit">' + icon('locate') + 'ดูทุกคน</button></div>' +
+      '<div id="loc-body">' + locBody() + '</div>';
+  }
+
+  function locBody() {
+    var l = locMe(), li = locList(), h = '', ps = pings();
+    if (ps.length) {
+      h += '<section class="page asks"><ul class="todo">' + ps.map(function (p) {
+        return askItem(p).replace('</li>', '<button class="btn small quiet" data-act="loc-skip" data-id="' + p.from + '">ไม่ใช่ตอนนี้</button></li>');
+      }).join('') + '</ul></section>';
+    }
+
+    // ของฉัน
+    h += '<section class="page mine"><div class="page-head"><h2>ตำแหน่งของฉัน</h2>' +
+      (l.sharing ? '<button class="btn small quiet" data-act="loc-settings">ตั้งค่า</button>' : '') + '</div>';
+    if (!l.sharing) {
+      h += '<p class="muted">ปิดอยู่ ไม่มีใครเห็นตำแหน่งของคุณ</p>' +
+        '<button class="btn primary wide" style="margin-top:14px" data-act="loc-settings">' + icon('pin') + 'เปิดแชร์ตำแหน่ง</button>';
+    } else if (l.paused_until) {
+      h += '<p class="state paused">' + icon('pause') + 'หยุดแชร์ชั่วคราวถึง ' + hm(l.paused_until) + '</p>' +
+        '<p class="muted small">ระหว่างนี้ไม่มีใครเห็นตำแหน่งของคุณ ครบเวลาแล้วกลับมาแชร์เอง</p>' +
+        '<button class="btn primary wide" style="margin-top:14px" data-act="loc-resume">แชร์ต่อเลย</button>';
+    } else {
+      var vs = l.viewers || [], seen = vs.filter(function (v) { return v.seen_at; }).sort(function (a, b) { return a.seen_at < b.seen_at ? 1 : -1; })[0];
+      h += '<p class="state on"><span class="live" aria-hidden="true"></span>' +
+        (vs.length ? 'แชร์อยู่ ' + esc(names(vs.map(function (v) { return v.id; }))) + ' เห็นได้' : 'เปิดแชร์อยู่ แต่ยังไม่ได้เลือกใคร') + '</p>' +
+        (seen ? '<p class="muted small">' + esc(member(seen.id).name) + 'เปิดดูล่าสุด ' + ago(seen.seen_at) + '</p>' : '');
+      var dev, my = l.loc;
+      if (!navigator.geolocation) dev = 'มือถือเครื่องนี้หาตำแหน่งไม่ได้';
+      else if (S.geo.err) dev = esc(S.geo.err) + '<br><button class="btn small" data-act="loc-send">ลองอีกครั้ง</button>';
+      else if (!geoOk()) dev = 'เครื่องนี้ยังไม่ได้ส่งตำแหน่ง<br><button class="btn small primary" data-act="loc-send">' + icon('locate') + 'ส่งจากเครื่องนี้</button>';
+      else dev = 'ส่งเองขณะเปิดแอป' + (my ? ' · ล่าสุด ' + ago(my.at) + (my.place ? ' (' + esc(atPlace(my.place)) + ')' : '') : '');
+      h += '<p class="dev small">' + dev + '</p>' +
+        '<div class="btn-row"><button class="btn" data-act="loc-status" data-st="leave">' + icon('go') + 'ออกเดินทาง</button>' +
+        '<button class="btn" data-act="loc-status" data-st="arrive">' + icon('flag') + 'ถึงแล้ว</button></div>' +
+        (vs.length ? '<p class="hint">กดแล้ว ' + esc(names(vs.map(function (v) { return v.id; }))) + ' ได้แจ้งเตือน</p>' : '') +
+        '<div class="btn-row slim"><button class="btn small quiet" data-act="loc-send">' + icon('locate') + 'ส่งตอนนี้</button>' +
+        '<button class="btn small quiet" data-act="loc-pause">' + icon('pause') + 'หยุดชั่วคราว</button></div>';
+    }
+    h += '</section>';
+
+    // คนในบ้าน
+    var people = li.people || [], others = li.others || [];
+    h += '<section class="page"><div class="page-head"><h2>คนในบ้าน</h2></div>';
+    if (!people.length && !others.length) {
+      h += '<p class="muted">ยังไม่มีคนในบ้านที่ใช้แอป ' + (me().role === 'admin' ? 'ส่งรหัสเชิญให้ที่หน้า "ฉัน"' : 'ให้ผู้ดูแลส่งรหัสเชิญให้') + '</p>';
+    }
+    if (people.length) h += '<ul class="people locs">' + people.map(personRow).join('') + '</ul>';
+    if (others.length) {
+      h += '<p class="sub-head">' + (people.length ? 'ยังไม่ได้แชร์ให้คุณเห็น' : 'ยังไม่มีใครแชร์ตำแหน่งให้คุณ') + '</p><ul class="people locs">' +
+        others.map(function (id) {
+          var m = member(id);
+          return '<li><span class="ava old">' + esc(initial(m.name)) + '</span><span class="who"><b>' + esc(m.name) + '</b></span>' +
+            '<button class="btn small" data-act="loc-ping" data-id="' + id + '">' + icon('ask') + 'ขอตำแหน่ง</button></li>';
+        }).join('') + '</ul>';
+    }
+    h += '</section>';
+
+    // ที่ประจำ
+    var places = l.places || [];
+    h += '<section class="page"><div class="page-head"><h2>ที่ประจำของฉัน</h2>' +
+      '<button class="btn small" data-act="place-new">' + icon('plus') + 'เพิ่มที่</button></div>' +
+      (places.length ? '<ul class="people">' + places.map(function (p) {
+        return '<li><span class="ava place">' + icon('pin') + '</span><span class="who"><b>' + esc(p.name) + '</b><br>' +
+          '<span class="muted small">รัศมี ' + fmtM(p.radius) + '</span></span>' +
+          '<button class="btn small quiet" data-act="place-edit" data-id="' + p.id + '">แก้</button></li>';
+      }).join('') + '</ul>'
+        : '<p class="muted">ตั้งชื่อที่ไว้ เช่น บ้าน ที่ทำงาน คนที่เห็นตำแหน่งของคุณจะเห็นว่า "อยู่บ้าน" ไม่ต้องดูแผนที่</p>') +
+      '</section>';
+
+    h += '<details class="page howto"><summary>อยากให้เห็นตลอด แม้ปิดแอป</summary>' +
+      '<p class="muted">มือถือไม่ยอมให้เว็บแอปส่งตำแหน่งตอนปิดอยู่ ถ้าอยากให้แม่เห็นตลอด ใช้ Google Maps คู่กันได้ ฟรี</p>' +
+      '<ol class="steps"><li>เปิดแอป Google Maps แตะรูปโปรไฟล์มุมขวาบน</li><li>เลือก "แชร์ตำแหน่ง" แล้วแตะ "แชร์ตำแหน่งใหม่"</li>' +
+      '<li>เลือก "จนกว่าคุณจะปิด" แล้วเลือกคนในบ้าน (เขาต้องมีบัญชี Google)</li></ol>' +
+      '<p class="muted small">ปิดได้ที่หน้าเดียวกัน · ถ้าทุกคนใช้ iPhone ใช้แอป "ค้นหาของฉัน" (Find My) แทนได้</p></details>';
+    return h;
+  }
+
+  function personRow(p) {
+    var m = member(p.id), t = locText(p), has = p.lat != null;
+    return '<li><button class="ava-btn" type="button" data-act="loc-focus" data-id="' + p.id + '"' + (has ? '' : ' disabled') +
+      ' aria-label="ดู' + esc(m.name) + 'บนแผนที่"><span class="ava' + (t.old ? ' old' : '') + '">' + esc(initial(m.name)) + '</span></button>' +
+      '<span class="who"><b>' + esc(m.name) + '</b> <span class="where' + (t.old ? ' old' : '') + '">' + esc(t.head) + '</span><br>' +
+      '<span class="muted small">' + esc(t.sub) + '</span></span>' +
+      '<span class="row-acts"><button class="btn small" data-act="loc-ping" data-id="' + p.id + '">' + icon('ask') + 'ขอตำแหน่ง</button>' +
+      (has ? '<a class="btn small quiet" href="' + gmaps(p.lat, p.lng) + '" target="_blank" rel="noopener" aria-label="เปิดตำแหน่งของ' + esc(m.name) + 'ใน Google Maps">Google Maps</a>' : '') +
+      '</span></li>';
+  }
+
+  /* แชร์ตำแหน่ง: เลือกคนที่เห็น — opt.add = ติ๊กคนที่ขอไว้ให้ · opt.reply = ส่งตอบคำขอทันที */
+  function locShareSheet(opt) {
+    opt = opt || {};
+    var l = locMe(), mine = me().id, on = {};
+    var cand = members().filter(function (m) { return m.id !== mine && m.active && m.linked; });
+    (l.viewers || []).forEach(function (v) { on[v.id] = 1; });
+    if (opt.add) on[opt.add] = 1;
+    var body = '<form id="share-form">' +
+      (opt.add ? '<p class="note-box">' + esc(member(opt.add).name) + 'ขอดูตำแหน่งของคุณ ติ๊กชื่อไว้ให้แล้ว</p>'
+        : '<p class="muted" style="margin-top:6px">เลือกคนที่เห็นตำแหน่งของคุณได้</p>') +
+      (cand.length ? '<div class="checks">' + cand.map(function (m) {
+        return '<label class="check"><input type="checkbox" name="v" value="' + m.id + '"' + (on[m.id] ? ' checked' : '') + '>' +
+          '<span class="ava sm" aria-hidden="true">' + esc(initial(m.name)) + '</span>' + esc(m.name) + '</label>';
+      }).join('') + '</div>' : '<p class="note-box">ยังไม่มีคนในบ้านที่ใช้แอป ให้ผู้ดูแลส่งรหัสเชิญก่อน</p>') +
+      '<ul class="facts"><li>ส่งตำแหน่งเฉพาะตอนเปิดแอป หรือตอนคุณกดส่ง</li>' +
+      '<li>เก็บแค่จุดล่าสุด ไม่เก็บเส้นทาง เก่าเกิน 24 ชม. ลบเอง</li>' +
+      '<li>ปิดเมื่อไรก็ได้ ตำแหน่งถูกลบทันที ผู้ดูแลก็เปิดแทนคุณไม่ได้</li></ul>' +
+      '<p class="err" role="alert"></p>' +
+      (cand.length ? '<button class="btn primary wide" type="submit" style="margin-top:18px">' +
+        (opt.reply ? 'แชร์และส่งตำแหน่งให้' : l.sharing ? 'บันทึก' : 'เปิดแชร์ตำแหน่ง') + '</button>' : '') +
+      (l.sharing && !opt.reply ? '<button class="btn danger wide" type="button" style="margin-top:10px" data-act="loc-off">ปิดแชร์ตำแหน่ง</button>' : '') +
+      '</form>';
+    openSheet(l.sharing && !opt.reply ? 'ตั้งค่าการแชร์ตำแหน่ง' : 'แชร์ตำแหน่ง', body, function (el) {
+      var f = $('#share-form', el);
+      f.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var vs = Array.prototype.map.call(f.querySelectorAll('[name=v]:checked'), function (x) { return x.value; });
+        var err = f.querySelector('.err');
+        if (!vs.length) { err.textContent = 'เลือกอย่างน้อย 1 คน'; return; }
+        busy(f.querySelector('[type=submit]'), async function () {
+          var was = sharingNow(), p = l.sharing ? { viewers: vs } : { sharing: true, viewers: vs };
+          if (opt.reply && l.paused_until) p.pause_minutes = 0;
+          await S.api.locShare(p);
+          await locLoad(); closeSheet();
+          if (!was || opt.reply) {
+            try { await sendNow(opt.reply ? { reply: true } : {}); }
+            catch (x) { await locLoad(); render(); return toast('เปิดแชร์แล้ว แต่ยังส่งตำแหน่งไม่ได้: ' + G.FamData.thaiError(x), true); }
+            await locLoad(); render();
+            return toast(opt.reply ? 'ส่งตำแหน่งให้' + member(opt.add).name + 'แล้ว' : 'เปิดแชร์ตำแหน่งแล้ว');
+          }
+          render(); toast('บันทึกแล้ว');
+        }).catch(function (x) { err.textContent = G.FamData.thaiError(x); });
+      });
+    });
+  }
+
+  function pauseSheet() {
+    openSheet('หยุดแชร์ชั่วคราว', '<p class="muted" style="margin-top:6px">ระหว่างนี้ไม่มีใครเห็นตำแหน่ง ตำแหน่งล่าสุดถูกลบทันที ครบเวลาแล้วกลับมาแชร์เอง</p>' +
+      '<div class="btn-row">' + [[30, '30 นาที'], [60, '1 ชั่วโมง'], [180, '3 ชั่วโมง'], [480, '8 ชั่วโมง']].map(function (x) {
+        return '<button type="button" class="btn" data-act="loc-pause-go" data-min="' + x[0] + '">' + x[1] + '</button>';
+      }).join('') + '</div>');
+  }
+
+  /* ที่ประจำ: ชื่อ + รัศมี + จุด (ที่ฉันอยู่ตอนนี้ / กลางแผนที่ / ที่เดิม) */
+  function placeSheet(id) {
+    var p = id ? (locMe().places || []).find(function (x) { return x.id === id; }) : null, r0 = p ? p.radius : 200;
+    var radii = [100, 200, 300, 500, 1000];
+    if (radii.indexOf(r0) < 0) radii.push(r0);
+    var body = '<form id="place-form">' +
+      '<label class="field"><span>ชื่อที่</span><input class="input" name="pname" maxlength="30" required autocomplete="off" value="' + esc(p ? p.name : '') + '" placeholder="เช่น บ้าน ที่ทำงาน โรงเรียน"></label>' +
+      '<label class="field"><span>ถือว่าอยู่ที่นี่ ถ้าอยู่ไม่เกิน</span><select class="input" name="radius">' + radii.sort(function (a, b) { return a - b; }).map(function (r) {
+        return '<option value="' + r + '"' + (r === r0 ? ' selected' : '') + '>' + fmtM(r) + '</option>';
+      }).join('') + '</select></label>' +
+      '<div class="field"><span>จุดบนแผนที่</span><div class="seg col">' +
+      (p ? '<label><input type="radio" name="where" value="keep" checked><span>ที่เดิม</span></label>' : '') +
+      '<label><input type="radio" name="where" value="here"' + (p ? '' : ' checked') + '><span>ที่ฉันอยู่ตอนนี้</span></label>' +
+      (S.map ? '<label><input type="radio" name="where" value="map"><span>กลางแผนที่ตอนนี้ (เลื่อนแผนที่ไว้ก่อน)</span></label>' : '') +
+      '</div></div><p class="err" role="alert"></p>' +
+      '<div class="btn-row"><button class="btn primary" type="submit">บันทึก</button>' +
+      (p ? '<button class="btn danger" type="button" data-act="place-delete" data-id="' + p.id + '">ลบที่นี้</button>' : '') + '</div></form>';
+    openSheet(p ? 'แก้ที่ประจำ' : 'เพิ่มที่ประจำ', body, function (el) {
+      var f = $('#place-form', el);
+      f.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var err = f.querySelector('.err'), where = f.elements.namedItem('where').value;
+        var q = { id: p ? p.id : null, name: f.elements.namedItem('pname').value, radius: +f.elements.namedItem('radius').value };
+        if (!q.name.trim()) { err.textContent = 'ตั้งชื่อที่ก่อน เช่น บ้าน'; return; }
+        busy(f.querySelector('[type=submit]'), async function () {
+          if (where === 'here') { var c = await getPos(); q.lat = c.latitude; q.lng = c.longitude; }
+          else if (where === 'map' && S.map) { var ce = S.map.getCenter(); q.lat = ce.lat; q.lng = ce.lng; }
+          await S.api.placeSave(q); await locLoad(); closeSheet(); render(); toast('บันทึกที่ประจำแล้ว');
+        }).catch(function (x) { err.textContent = G.FamData.thaiError(x); });
+      });
+    });
+  }
+
+  /* ── หาตำแหน่งของเครื่องนี้ แล้วส่ง ─────────────────────────────────────────── */
+  function geoErr(e) {
+    if (e && e.code === 1) return 'ยังไม่ได้อนุญาตให้แอปรู้ตำแหน่ง — เปิดในการตั้งค่าของเบราว์เซอร์ / มือถือ';
+    if (e && e.code === 3) return 'หาตำแหน่งนานเกินไป ลองออกที่โล่ง หรือเปิด GPS';
+    return 'หาตำแหน่งไม่ได้ — เปิด GPS แล้วลองใหม่';
+  }
+  function getPos() {
+    return new Promise(function (ok, no) {
+      if (!navigator.geolocation) return no(new Error('มือถือเครื่องนี้หาตำแหน่งไม่ได้'));
+      navigator.geolocation.getCurrentPosition(function (p) { ok(p.coords); },
+        function (e) { S.geo.err = geoErr(e); no(new Error(geoErr(e))); },
+        { enableHighAccuracy: true, timeout: 20000, maximumAge: 15000 });
+    });
+  }
+  async function sendNow(extra) {
+    var c = await getPos();
+    S.geo.last = { lat: c.latitude, lng: c.longitude, acc: c.accuracy, t: Date.now() };
+    S.geo.err = null;
+    localStorage.setItem(geoKey(), '1');
+    var r = await sendPos(extra);
+    geoSync();
+    return r;
+  }
+  async function sendPos(extra) {
+    var g = S.geo.last;
+    var r = await S.api.locUpdate(Object.assign({ lat: +g.lat.toFixed(6), lng: +g.lng.toFixed(6), acc: Math.round(g.acc || 0) }, extra || {}));
+    if (r && r.saved !== false) {
+      S.geo.sent = { lat: g.lat, lng: g.lng, t: Date.now() };
+      if (S.loc && S.loc.me) {
+        var prev = S.loc.me.loc || {};
+        S.loc.me.loc = { lat: g.lat, lng: g.lng, acc: g.acc, at: new Date().toISOString(), place: myPlaceAt(g.lat, g.lng),
+          status: (extra && extra.status) || prev.status || null, status_at: extra && extra.status ? new Date().toISOString() : prev.status_at || null };
+      }
+    }
+    return r;
+  }
+  // ส่งเองขณะเปิดแอป: ขยับเกิน 75 ม. (ห่างกันอย่างน้อย 15 วิ) หรือทุก 2 นาที
+  function onPos(p) {
+    var c = p.coords, now = Date.now(), s = S.geo.sent;
+    S.geo.last = { lat: c.latitude, lng: c.longitude, acc: c.accuracy, t: now };
+    if (S.geo.err) { S.geo.err = null; paintLocLive(); }
+    if (s && (now - s.t < 15000 || (distM(s.lat, s.lng, c.latitude, c.longitude) < 75 && now - s.t < 120000))) return;
+    if (S.geo.sending) return;
+    S.geo.sending = true;
+    sendPos({}).then(function () { if (route().page === 'loc') paintLocLive(); })
+      .catch(function () { quiet(locLoad().then(function () { geoSync(); paintLocLive(); })); })
+      .finally(function () { S.geo.sending = false; });
+  }
+  function onPosErr(e) {
+    S.geo.err = geoErr(e);
+    if (e && e.code === 1) { localStorage.removeItem(geoKey()); geoSync(); }
+    paintLocLive();
+  }
+  function geoSync() {
+    var want = !!(S.sess && S.lock && S.lock.unlocked() && !S.pin && sharingNow() && geoOk() &&
+      document.visibilityState === 'visible' && navigator.geolocation);
+    if (want && S.geo.watch == null) {
+      S.geo.watch = navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 15000, timeout: 60000 });
+    } else if (!want && S.geo.watch != null) {
+      navigator.geolocation.clearWatch(S.geo.watch);
+      S.geo.watch = null;
+    }
+  }
+  // หน้าตำแหน่งเปิดอยู่ → ดึงตำแหน่งคนอื่นใหม่ทุก 15 วินาที (ไม่วาดแผนที่ใหม่ทั้งหน้า)
+  function pollSync() {
+    var want = !!(S.sess && !S.pin && route().page === 'loc' && document.visibilityState === 'visible');
+    if (want && !S.poll) S.poll = setInterval(function () { quiet(locLoad().then(paintLocLive)); }, 15000);
+    else if (!want && S.poll) { clearInterval(S.poll); S.poll = null; }
+  }
+  function paintLocLive() {
+    var b = $('#loc-body');
+    if (!b || route().page !== 'loc' || sheet.open) return;
+    b.innerHTML = locBody();
+    drawMarkers(false);
+  }
+
+  /* ── แผนที่ (Leaflet + OpenStreetMap) ─────────────────────────────────────── */
+  function loadLeaflet() {
+    if (G.L && G.L.map) return Promise.resolve(G.L);
+    if (loadLeaflet.p) return loadLeaflet.p;
+    function tag(name, attrs) {
+      return new Promise(function (ok, no) {
+        var t = document.createElement(name);
+        Object.keys(attrs).forEach(function (k) { t[k] = attrs[k]; });
+        t.onload = ok; t.onerror = function () { no(new Error('โหลดแผนที่ไม่ได้')); };
+        document.head.appendChild(t);
+      });
+    }
+    loadLeaflet.p = Promise.all([
+      tag('link', { rel: 'stylesheet', href: LEAF + 'leaflet.css', integrity: LEAF_SRI.css, crossOrigin: 'anonymous' }),
+      tag('script', { src: LEAF + 'leaflet.js', integrity: LEAF_SRI.js, crossOrigin: 'anonymous' }),
+    ]).then(function () { return G.L; }, function (e) { loadLeaflet.p = null; throw e; });
+    return loadLeaflet.p;
+  }
+  function mountMap() {
+    var slot = $('#map-slot');
+    if (!slot) return;
+    if (S.map && S.mapEl) { slot.replaceWith(S.mapEl); S.map.invalidateSize(); drawMarkers(false); return; }
+    loadLeaflet().then(function (Lf) {
+      var slot2 = $('#map-slot');
+      if (!slot2 || S.map) return mountMap();
+      var el = document.createElement('div');
+      el.className = 'map';
+      el.setAttribute('role', 'region');
+      el.setAttribute('aria-label', 'แผนที่ตำแหน่งคนในบ้าน');
+      slot2.replaceWith(el);
+      S.mapEl = el;
+      S.map = Lf.map(el, { zoomControl: false, scrollWheelZoom: false }).setView(BKK, 11);
+      Lf.control.zoom({ position: 'bottomright', zoomInTitle: 'ขยาย', zoomOutTitle: 'ย่อ' }).addTo(S.map);
+      Lf.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      }).addTo(S.map);
+      S.mapLayer = Lf.layerGroup().addTo(S.map);
+      drawMarkers(true);
+    }).catch(function () {
+      var s2 = $('#map-slot');
+      if (s2) s2.innerHTML = '<p>โหลดแผนที่ไม่ได้ ยังดูรายชื่อด้านล่าง และเปิดใน Google Maps ได้</p>';
+    });
+  }
+  function mk(letter, label, cls) {
+    return G.L.divIcon({ className: 'mk' + (cls ? ' ' + cls : ''), html: '<b>' + esc(letter) + '</b><i>' + esc(label) + '</i>', iconSize: [40, 48], iconAnchor: [20, 48] });
+  }
+  function myPos() {
+    if (!sharingNow()) return null;
+    var g = S.geo.last, l = locMe().loc;
+    if (g && (!l || g.t >= Date.parse(l.at))) return g;
+    return l && l.lat != null ? l : null;
+  }
+  function drawMarkers(fit) {
+    if (!S.map || !G.L || !S.mapLayer) return;
+    var Lf = G.L, pts = [];
+    S.mapLayer.clearLayers();
+    (locMe().places || []).forEach(function (p) {
+      Lf.circle([p.lat, p.lng], { radius: p.radius, color: '#0B5E4F', weight: 1.5, dashArray: '4 6', fillColor: '#0B5E4F', fillOpacity: 0.06, interactive: false }).addTo(S.mapLayer);
+    });
+    (locList().people || []).forEach(function (p) {
+      if (p.lat == null) return;
+      var m = member(p.id), t = locText(p);
+      Lf.marker([p.lat, p.lng], { icon: mk(initial(m.name), m.name, t.old ? 'old' : ''), title: m.name + ' — ' + t.head, keyboard: false }).addTo(S.mapLayer);
+      pts.push([p.lat, p.lng]);
+    });
+    var my = myPos();
+    if (my) {
+      Lf.marker([my.lat, my.lng], { icon: mk(initial(me().name), 'ฉัน', 'me'), title: 'ตำแหน่งของฉัน', keyboard: false, zIndexOffset: 500 }).addTo(S.mapLayer);
+      pts.push([my.lat, my.lng]);
+    }
+    if (!fit) return;
+    if (pts.length > 1) S.map.fitBounds(pts, { padding: [56, 56], maxZoom: 15 });
+    else if (pts.length) S.map.setView(pts[0], 15);
+  }
+
+  /* ── แจ้งเตือน (Web Push) ────────────────────────────────────────────────────
+   * เครื่องสมัครรับเอง ข้อความเข้ารหัสจากตัวส่งถึงเครื่องโดยตรง · บน iPhone ต้องติดตั้งเป็นแอปก่อน (iOS 16.4+) */
+  function pushSupport() {
+    var ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+    var standalone = G.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+    if (S.demo) return 'ok';
+    if (!('serviceWorker' in navigator) || !('PushManager' in G) || !('Notification' in G)) return ios && !standalone ? 'ios-install' : 'none';
+    if (Notification.permission === 'denied') return 'denied';
+    return 'ok';
+  }
+  function swStart() {
+    if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
+    quiet(navigator.serviceWorker.register('./sw.js'));
+    navigator.serviceWorker.addEventListener('message', function (e) {
+      var to = e.data && e.data.open;
+      if (!to) return;
+      var h = '';
+      try { h = new URL(to).hash; } catch (x) { return; }
+      if (h && location.hash !== h) location.hash = h;
+      else if (S.sess && !S.pin) reload();
+    });
+  }
+  function swReady() {
+    return navigator.serviceWorker.register('./sw.js').then(function () {
+      return Promise.race([navigator.serviceWorker.ready, new Promise(function (ok, no) {
+        setTimeout(function () { no(new Error('เปิดตัวรับแจ้งเตือนไม่สำเร็จ ลองโหลดหน้าใหม่')); }, 10000);
+      })]);
+    });
+  }
+  function unb64(s) {
+    s = String(s).replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    return Uint8Array.from(atob(s), function (c) { return c.charCodeAt(0); });
+  }
+  function b64(buf) {
+    var a = new Uint8Array(buf), s = '';
+    for (var i = 0; i < a.length; i++) s += String.fromCharCode(a[i]);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function deviceLabel() {
+    var ua = navigator.userAgent;
+    return /iphone/i.test(ua) ? 'iPhone' : /ipad/i.test(ua) ? 'iPad' : /android/i.test(ua) ? 'Android' : 'คอมพิวเตอร์';
+  }
+  async function pushDevice() { // เครื่องนี้รับแจ้งเตือนอยู่ไหม (คืน PushSubscription / true / null)
+    if (S.demo) return localStorage.getItem(keyOf('push')) === '1';
+    if (pushSupport() !== 'ok') return null;
+    var reg = await navigator.serviceWorker.getRegistration();
+    return reg ? reg.pushManager.getSubscription() : null;
+  }
+  function pushRemember(sub) {
+    var j = sub.toJSON();
+    return S.api.pushSave({ endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, label: deviceLabel() });
+  }
+  async function pushOn() {
+    if (S.demo) { await S.api.pushSave({}); localStorage.setItem(keyOf('push'), '1'); return; }
+    var sup = pushSupport();
+    if (sup !== 'ok') throw new Error(sup === 'denied' ? 'เครื่องนี้ปิดแจ้งเตือนของแอปไว้ — เปิดในการตั้งค่าเบราว์เซอร์ก่อน' : 'เครื่องนี้รับแจ้งเตือนไม่ได้');
+    var key = await S.api.pushKey();
+    if (!key) throw new Error('ระบบส่งแจ้งเตือนยังตั้งค่าไม่เสร็จ ลองใหม่ภายหลัง');
+    var perm = await Notification.requestPermission();
+    if (perm !== 'granted') throw new Error(perm === 'denied' ? 'ถูกปิดแจ้งเตือนไว้ — เปิดในการตั้งค่าเบราว์เซอร์ก่อน' : 'ยังไม่ได้กดอนุญาตแจ้งเตือน');
+    var reg = await swReady();
+    var sub = await reg.pushManager.getSubscription();
+    if (sub && sub.options && sub.options.applicationServerKey && b64(sub.options.applicationServerKey) !== key) { await sub.unsubscribe(); sub = null; }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(key) });
+    await pushRemember(sub);
+    S.pushSynced = true;
+  }
+  async function pushForget() { // ปิดในเครื่องนี้ (และตอนออกจากระบบ) — ไม่ค้างส่งหาเครื่องที่คนอื่นจะมาใช้
+    try {
+      if (S.demo) { localStorage.removeItem(keyOf('push')); if (S.sess) await S.api.pushDelete(''); return; }
+      var sub = await pushDevice();
+      if (!sub || !sub.endpoint) return;
+      var ep = sub.endpoint;
+      await sub.unsubscribe();
+      if (S.sess) await Promise.race([S.api.pushDelete(ep), new Promise(function (ok) { setTimeout(ok, 3000); })]);
+    } catch (e) { /* ไม่มีเน็ตก็ปิดในเครื่องได้ */ }
+  }
+  function pushSection() {
+    var sup = pushSupport(), st = S.push || {}, h = '<section class="page" id="notify"><div class="page-head"><h2>แจ้งเตือน</h2></div>';
+    if (sup === 'ios-install') h += '<p class="muted">บน iPhone / iPad ต้องติดตั้งแอปลงหน้าจอโฮมก่อน (iOS 16.4 ขึ้นไป) แล้วเปิดจากไอคอน "บ้านเรา" จึงเปิดแจ้งเตือนได้ ดูวิธีติดตั้งด้านล่าง</p>';
+    else if (sup === 'none') h += '<p class="muted">เบราว์เซอร์นี้รับแจ้งเตือนไม่ได้ ลองเปิดใน Chrome</p>';
+    else if (sup === 'denied') h += '<p class="muted">เครื่องนี้ปิดแจ้งเตือนของแอปไว้ เปิดได้ที่การตั้งค่าเบราว์เซอร์ (แตะไอคอนข้างที่อยู่เว็บ → การแจ้งเตือน → อนุญาต) แล้วกลับมาหน้านี้</p>';
+    else if (S.pushDev) {
+      h += '<p class="state on"><span class="live" aria-hidden="true"></span>เครื่องนี้รับแจ้งเตือนอยู่</p>' +
+        '<div class="btn-row slim"><button class="btn small" data-act="push-test">' + icon('bell') + 'ลองส่งหาตัวเอง</button>' +
+        '<button class="btn small quiet" data-act="push-off">ปิดในเครื่องนี้</button></div>';
+    } else {
+      h += '<p class="muted">เด้งบอกบนมือถือเมื่อมีรายการรอคุณยืนยัน ถึงวันผ่อน หรือมีคนขอตำแหน่ง แม้ไม่ได้เปิดแอป</p>' +
+        '<button class="btn primary wide" style="margin-top:14px" data-act="push-on">' + icon('bell') + 'เปิดแจ้งเตือนในเครื่องนี้</button>' +
+        (S.push && S.push.ready === false && !S.demo ? '<p class="hint">ระบบส่งแจ้งเตือนยังตั้งค่าไม่เสร็จ</p>' : '');
+    }
+    h += '<div class="prefs"><p class="sub-head" style="border:0;padding:0;margin-top:14px">เรื่องที่อยากให้บอก</p>' +
+      '<label class="check"><input type="checkbox" data-pref="debt"' + (st.debt !== false ? ' checked' : '') + '><span>สมุดหนี้<br><span class="muted small">รายการรอยืนยัน ถึงวันผ่อน</span></span></label>' +
+      '<label class="check"><input type="checkbox" data-pref="loc"' + (st.loc !== false ? ' checked' : '') + '><span>ตำแหน่ง<br><span class="muted small">มีคนขอตำแหน่ง ออกเดินทาง ถึงแล้ว</span></span></label></div>' +
+      '<p class="hint">ข้อความแจ้งเตือนไม่บอกยอดเงินหรือที่อยู่ คนที่เห็นหน้าจอมือถือคุณจะไม่รู้รายละเอียด</p></section>';
     return h;
   }
 
@@ -917,6 +1454,73 @@
         S.install.prompt();
         S.install.userChoice.finally(function () { S.install = null; render(); });
         return;
+      case 'loc-settings': return locShareSheet();
+      case 'loc-off':
+        if (!confirm('ปิดแชร์ตำแหน่ง? ตำแหน่งล่าสุดของคุณจะถูกลบทันที')) return;
+        return busy(btn, async function () {
+          await S.api.locShare({ sharing: false }); localStorage.removeItem(geoKey());
+          closeSheet(); await locLoad(); render(); toast('ปิดแชร์ตำแหน่งแล้ว');
+        });
+      case 'loc-pause': return pauseSheet();
+      case 'loc-pause-go':
+        return busy(btn, async function () {
+          await S.api.locShare({ pause_minutes: +btn.dataset.min }); closeSheet(); await locLoad(); render();
+          toast('หยุดแชร์ถึง ' + hm(locMe().paused_until));
+        });
+      case 'loc-resume':
+        return busy(btn, async function () {
+          await S.api.locShare({ pause_minutes: 0 }); await locLoad();
+          if (geoOk()) await sendNow({});
+          await locLoad(); render(); toast('แชร์ตำแหน่งต่อแล้ว');
+        });
+      case 'loc-send':
+        return busy(btn, async function () { await sendNow({}); await locLoad(); render(); toast('ส่งตำแหน่งแล้ว'); });
+      case 'loc-status':
+        return busy(btn, async function () {
+          var st = btn.dataset.st, res = await sendNow({ status: st });
+          await locLoad(); render();
+          toast((st === 'leave' ? 'บอกแล้วว่าออกเดินทาง' : 'บอกแล้วว่าถึงแล้ว') + (res && res.told ? ' (แจ้ง ' + res.told + ' คน)' : ''));
+        });
+      case 'loc-ping':
+        return busy(btn, async function () {
+          await S.api.locPing(id);
+          var nm = member(id).name;
+          toast('ขอแล้ว — ' + nm + 'จะได้แจ้งเตือน หรือเห็นคำขอตอนเปิดแอป');
+        });
+      case 'loc-reply': {
+        var lm = locMe(), isViewer = (lm.viewers || []).some(function (v) { return v.id === id; });
+        if (!lm.sharing || lm.paused_until || !isViewer) return locShareSheet({ add: id, reply: true });
+        return busy(btn, async function () {
+          await sendNow({ reply: true }); await locLoad(); render(); toast('ส่งตำแหน่งให้' + member(id).name + 'แล้ว');
+        });
+      }
+      case 'loc-skip': {
+        var sk = skipMap(), pg = (locMe().pings || []).find(function (x) { return x.from === id; });
+        if (pg) { sk[id] = pg.at; localStorage.setItem(skipKey(), JSON.stringify(sk)); }
+        return render();
+      }
+      case 'loc-refresh': return busy(btn, async function () { await locLoad(); render(); });
+      case 'loc-fit': return drawMarkers(true);
+      case 'loc-focus': {
+        var pp = (locList().people || []).find(function (x) { return x.id === id; });
+        if (!pp || pp.lat == null || !S.map) return;
+        S.map.setView([pp.lat, pp.lng], 16);
+        var mw = $('.map-wrap'); if (mw) mw.scrollIntoView({ block: 'start' });
+        return;
+      }
+      case 'place-new': return placeSheet(null);
+      case 'place-edit': return placeSheet(id);
+      case 'place-delete':
+        if (!confirm('ลบที่นี้?')) return;
+        return busy(btn, async function () { await S.api.placeDelete(id); closeSheet(); await locLoad(); render(); toast('ลบแล้ว'); });
+      case 'push-on': return busy(btn, async function () { await pushOn(); await load(); render(); toast('เปิดแจ้งเตือนในเครื่องนี้แล้ว'); });
+      case 'push-off':
+        return busy(btn, async function () { await pushForget(); await load(); render(); toast('ปิดแจ้งเตือนในเครื่องนี้แล้ว'); });
+      case 'push-test':
+        return busy(btn, async function () {
+          var ok = await S.api.pushTest();
+          toast(S.api.demo ? 'โหมดทดลองไม่ส่งจริง — ของจริงจะเด้งขึ้นบนมือถือ' : ok ? 'ส่งแล้ว รอสักครู่จะเด้งขึ้นมา' : 'บัญชีนี้ยังไม่มีเครื่องที่รับแจ้งเตือน', !ok && !S.api.demo);
+        });
       case 'demo-as': return busy(btn, async function () { await S.api.demoSwitch(id); await load(); location.hash = '#home'; render(); });
       case 'demo-reset':
         if (!confirm('ล้างข้อมูลทดลองทั้งหมด แล้วเริ่มใหม่?')) return;
@@ -933,6 +1537,18 @@
     e.preventDefault();
     if (btn.classList.contains('line') && e.target.closest('button') && e.target.closest('button') !== btn) return;
     quiet(Promise.resolve(act(btn)));
+  });
+  // ติ๊กเปิด / ปิดแจ้งเตือนแต่ละเรื่อง
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t.matches || !t.matches('[data-pref]')) return;
+    var k = t.dataset.pref, p = {};
+    p[k] = t.checked; t.disabled = true;
+    S.api.prefsSet(p).then(function () {
+      if (S.push) S.push[k] = t.checked;
+      toast((t.checked ? 'เปิด' : 'ปิด') + 'แจ้งเตือนเรื่อง' + (k === 'debt' ? 'สมุดหนี้' : 'ตำแหน่ง') + 'แล้ว');
+    }).catch(function (x) { t.checked = !t.checked; toast(G.FamData.thaiError(x), true); })
+      .finally(function () { t.disabled = false; });
   });
   document.addEventListener('keydown', function (e) {
     if (S.pin && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -958,12 +1574,14 @@
   // ออกไปนานเกิน 3 นาที — ล็อก ต้องใส่รหัส 6 หลักใหม่ (เหมือนแอปธนาคาร)
   var LOCK_AFTER = 3 * 60 * 1000;
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'hidden') { S.away = Date.now(); return; }
+    if (document.visibilityState === 'hidden') { S.away = Date.now(); geoSync(); pollSync(); return; }
     if (S.lock.unlocked() && S.away && Date.now() - S.away > LOCK_AFTER) {
-      S.away = 0; closeSheet(); S.lock.lock(); S.sess = null; S.info = null; S.debts = [];
+      S.away = 0; closeSheet(); S.lock.lock(); S.sess = null; S.info = null; S.debts = []; S.loc = null;
+      geoSync(); pollSync();
       return paintUnlock();
     }
     if (S.sess && !S.pin && !sheet.open && Date.now() - (S.seen || 0) > 30000) { S.seen = Date.now(); reload(); }
+    else { geoSync(); pollSync(); }
   });
 
   /* ── เริ่ม ──────────────────────────────────────────────────────────────── */
@@ -972,6 +1590,7 @@
     var demo = /[?&]demo\b/.test(location.search) || !cfg.url || !cfg.anonKey;
     S.demo = demo;
     S.lock = G.FamLock(demo ? 'fam:demo:' : 'fam:');
+    swStart();
     var code = takeInvite();
     try {
       S.api = demo ? G.FamData.demo() : await G.FamData.supa(cfg, S.lock.storage);

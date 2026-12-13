@@ -209,6 +209,8 @@ begin
   insert into public.join_requests (user_id, email, name)
   values (auth.uid(), coalesce(auth.jwt() ->> 'email', ''), v_name)
   on conflict (user_id) do update set name = excluded.name, at = now();
+  perform private.notify(m.id, 'family', 'มีคนขอเข้าบ้าน รอคุณกดรับ', './#me', 'join')
+     from public.members m where m.role = 'admin' and m.active;
 end $$;
 
 -- ── ผู้ดูแล: รับคนเข้าบ้าน (p_member ว่าง = คนใหม่ / ใส่ = ผูกกับชื่อที่มีอยู่แล้ว) ──
@@ -230,6 +232,7 @@ begin
     update public.members set user_id = r.user_id, email = r.email, active = true, role = p_role
      where id = p_member;
     if not found then raise exception 'ไม่พบชื่อนี้ในบ้าน' using errcode = 'P0001'; end if;
+    delete from public.push_subs where member_id = p_member and user_id <> r.user_id;  -- เครื่องเก่าเลิกรับแจ้งเตือน
   end if;
   delete from public.join_requests where user_id = p_user;
 end $$;
@@ -307,6 +310,7 @@ begin
       if v_date > current_date + 1 then raise exception 'วันที่อยู่ในอนาคต' using errcode = 'P0001'; end if;
       insert into public.debt_entries (debt_id, kind, amount, on_date, note, created_by)
       values (v_id, 'borrow', round(v_first, 2), v_date, left(trim(coalesce(p ->> 'first_note', '')), 200), v_me);
+      perform private.notify(v_other, 'debt', private.mname(v_me) || ' จดหนี้ก้อนใหม่ รอคุณยืนยัน', './#debt/' || v_id, 'debt-' || v_id);
     end if;
   else
     update public.debts set
@@ -364,6 +368,9 @@ begin
     insert into public.debt_entries (debt_id, kind, amount, on_date, note, slip, created_by)
     values (v_debt, p ->> 'kind', v_amt, v_date, left(trim(coalesce(p ->> 'note', '')), 200), v_slip, v_me)
     returning id into v_id;
+    perform private.notify(case when d.lender = v_me then d.borrower else d.lender end, 'debt',
+      private.mname(v_me) || ' จดรายการใหม่ รอคุณยืนยัน', './#debt/' || v_debt, 'debt-' || v_debt)
+      from public.debts d where d.id = v_debt;
   else
     if e.created_by <> v_me then raise exception 'แก้ได้เฉพาะคนที่จดรายการนี้' using errcode = 'P0001'; end if;
     if e.ok_at is not null then raise exception 'อีกฝ่ายยืนยันแล้ว — ให้เขากดยกเลิกยืนยันก่อนจึงแก้ได้' using errcode = 'P0001'; end if;
@@ -397,6 +404,9 @@ begin
   if e.created_by = v_me then raise exception 'ยืนยันรายการที่ตัวเองจดไม่ได้ — ให้อีกฝ่ายกด' using errcode = 'P0001'; end if;
   if p_on then
     update public.debt_entries set ok_by = v_me, ok_at = now() where id = p_id;
+    if e.ok_at is null then
+      perform private.notify(e.created_by, 'debt', private.mname(v_me) || ' ยืนยันรายการแล้ว', './#debt/' || e.debt_id, 'ok-' || e.debt_id);
+    end if;
   else
     if e.ok_by is distinct from v_me then raise exception 'ยกเลิกได้เฉพาะคนที่กดยืนยัน' using errcode = 'P0001'; end if;
     update public.debt_entries set ok_by = null, ok_at = null where id = p_id;
@@ -489,6 +499,7 @@ begin
   update public.members set user_id = auth.uid(), email = coalesce(auth.jwt() ->> 'email', ''), active = true
    where id = v_inv.member_id returning name into v_name;
   delete from public.invites where member_id = v_inv.member_id;
+  delete from public.push_subs where member_id = v_inv.member_id and user_id <> auth.uid();  -- เครื่องเก่าเลิกรับแจ้งเตือน
   delete from public.join_requests where user_id = auth.uid();
   return jsonb_build_object('ok', true, 'name', v_name);
 end $$;
@@ -532,3 +543,522 @@ create policy fam_slips_add on storage.objects for insert to authenticated
 drop policy if exists fam_slips_del on storage.objects;
 create policy fam_slips_del on storage.objects for delete to authenticated
   using (bucket_id = 'slips' and private.slip_ok(name));
+
+-- ════════════════════════════════════════════════════════════════════════════
+--  แจ้งเตือนบนมือถือ (Web Push)
+--   • แต่ละเครื่องสมัครรับเอง (push_subs) ข้อความเข้าคิว push_outbox → ตัวส่ง (Edge Function notify) ส่งออก
+--   • ข้อความห้ามมียอดเงิน พิกัด หรือชื่อสถานที่ — หน้าจอล็อกคนอื่นเห็นได้
+--   • กุญแจส่ง (VAPID) ตัวส่งสร้างเองครั้งแรก เก็บใน private.push_config ไม่อยู่ในไฟล์นี้
+--   • ตั้งค่าฝั่งเซิร์ฟเวอร์ (pg_net, pg_cron, ที่อยู่ตัวส่ง) อยู่ใน supabase/server.sql
+-- ════════════════════════════════════════════════════════════════════════════
+create table if not exists public.push_subs (
+  id        uuid primary key default gen_random_uuid(),
+  member_id uuid not null references public.members (id) on delete cascade,
+  user_id   uuid not null,                                       -- บัญชีที่สมัครจากเครื่องนี้
+  endpoint  text not null unique check (endpoint ~ '^https://' and length(endpoint) <= 1000),
+  p256dh    text not null check (length(p256dh) between 40 and 200),
+  auth      text not null check (length(auth) between 10 and 100),
+  label     text not null default '' check (length(label) <= 60),
+  fails     smallint not null default 0,
+  at        timestamptz not null default now()
+);
+create index if not exists push_subs_member on public.push_subs (member_id);
+
+create table if not exists public.member_prefs (
+  member_id   uuid primary key references public.members (id) on delete cascade,
+  notify_debt boolean not null default true,     -- สมุดหนี้: รายการรอยืนยัน / ถึงวันผ่อน
+  notify_loc  boolean not null default true      -- ตำแหน่ง: มีคนขอตำแหน่ง / ออกเดินทาง / ถึงแล้ว
+);
+
+create table if not exists public.push_outbox (
+  id        bigint generated always as identity primary key,
+  member_id uuid not null references public.members (id) on delete cascade,
+  kind      text not null check (kind in ('debt', 'loc', 'family', 'test')),
+  title     text not null,
+  body      text not null,
+  url       text not null default './',
+  tag       text not null default '',
+  at        timestamptz not null default now(),
+  sent_at   timestamptz,
+  tries     smallint not null default 0
+);
+create index if not exists push_outbox_unsent on public.push_outbox (id) where sent_at is null;
+create index if not exists push_outbox_member on public.push_outbox (member_id, at);
+
+create table if not exists private.push_config (
+  id          smallint primary key default 1 check (id = 1),
+  url         text not null default '',             -- ที่อยู่ตัวส่ง
+  secret      text not null default '',             -- รหัสที่ฐานข้อมูลใช้ปลุกตัวส่ง
+  subject     text not null default 'https://guntrep369-lab.github.io/family/',
+  public_key  text,                                 -- ตัวส่งสร้างเองครั้งแรก
+  private_jwk jsonb,
+  at          timestamptz not null default now()
+);
+
+alter table public.push_subs enable row level security;
+alter table public.member_prefs enable row level security;
+alter table public.push_outbox enable row level security;
+alter table private.push_config enable row level security;
+revoke all on public.push_subs, public.member_prefs, public.push_outbox from anon, authenticated;
+revoke all on private.push_config from public, anon, authenticated;
+
+create or replace function private.bkk_today() returns date
+language sql stable set search_path = '' as $$
+  select ((now() at time zone 'UTC') + interval '7 hours')::date
+$$;
+
+create or replace function private.mname(p_id uuid) returns text
+language sql stable security definer set search_path = '' as $$
+  select name from public.members where id = p_id
+$$;
+
+-- ปลุกตัวส่ง (มี pg_net เฉพาะบน Supabase — ตอนทดสอบไม่มีก็ข้ามไป)
+create or replace function private.push_kick() returns void
+language plpgsql security definer set search_path = '' as $$
+declare c record;
+begin
+  if not exists (select 1 from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+                  where n.nspname = 'net' and p.proname = 'http_post') then
+    return;
+  end if;
+  select url, secret into c from private.push_config where id = 1;
+  if not found or c.url = '' or c.secret = '' then return; end if;
+  execute 'select net.http_post(url := $1, body := $2, headers := $3, timeout_milliseconds := 10000)'
+    using c.url, '{}'::jsonb, jsonb_build_object('Content-Type', 'application/json', 'x-fam-secret', c.secret);
+end $$;
+
+create or replace function private.outbox_kick() returns trigger
+language plpgsql security definer set search_path = '' as $$
+begin
+  perform private.push_kick();
+  return null;
+end $$;
+drop trigger if exists push_outbox_kick on public.push_outbox;
+create trigger push_outbox_kick after insert on public.push_outbox
+  for each statement execute function private.outbox_kick();
+
+-- เข้าคิวแจ้งเตือน 1 คน — ข้ามถ้าไม่มีเครื่องที่รับ / ปิดเรื่องนี้ไว้ / ไม่ได้ใช้งาน
+create or replace function private.notify(p_member uuid, p_kind text, p_body text, p_url text default './', p_tag text default '')
+returns void language plpgsql security definer set search_path = '' as $$
+begin
+  if p_member is null then return; end if;
+  if not exists (select 1 from public.members m join public.push_subs s on s.member_id = m.id and s.user_id = m.user_id
+                  where m.id = p_member and m.active) then
+    return;
+  end if;
+  if p_kind = 'debt' and exists (select 1 from public.member_prefs where member_id = p_member and not notify_debt) then return; end if;
+  if p_kind = 'loc' and exists (select 1 from public.member_prefs where member_id = p_member and not notify_loc) then return; end if;
+  insert into public.push_outbox (member_id, kind, title, body, url, tag)
+  values (p_member, p_kind, 'บ้านเรา', left(coalesce(p_body, ''), 120), left(coalesce(p_url, './'), 200), left(coalesce(p_tag, ''), 60));
+end $$;
+
+-- กุญแจสาธารณะไว้ให้เครื่องสมัครรับ (null = ตัวส่งยังไม่เคยทำงาน)
+create or replace function public.fam_push_key() returns text
+language sql stable security definer set search_path = '' as $$
+  select case when private.my_mid() is not null then (select public_key from private.push_config where id = 1) end
+$$;
+
+-- p: {endpoint, p256dh, auth, label}
+create or replace function public.fam_push_save(p jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid();
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if coalesce(p ->> 'endpoint', '') !~ '^https://[^[:space:]]+$' or length(p ->> 'endpoint') not between 16 and 1000
+     or coalesce(p ->> 'p256dh', '') !~ '^[A-Za-z0-9_=-]{80,100}$'
+     or coalesce(p ->> 'auth', '') !~ '^[A-Za-z0-9_=-]{16,30}$' then
+    raise exception 'ข้อมูลเครื่องไม่ถูกต้อง' using errcode = 'P0001';
+  end if;
+  insert into public.push_subs (member_id, user_id, endpoint, p256dh, auth, label)
+  values (v_me, auth.uid(), p ->> 'endpoint', p ->> 'p256dh', p ->> 'auth', left(trim(coalesce(p ->> 'label', '')), 60))
+  on conflict (endpoint) do update set member_id = excluded.member_id, user_id = excluded.user_id,
+    p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label, fails = 0, at = now();
+  delete from public.push_subs where member_id = v_me
+    and id not in (select id from public.push_subs where member_id = v_me order by at desc limit 10);
+end $$;
+
+create or replace function public.fam_push_delete(p_endpoint text) returns void
+language sql security definer set search_path = '' as $$
+  delete from public.push_subs where endpoint = p_endpoint and (user_id = auth.uid() or member_id = private.my_mid())
+$$;
+
+create or replace function public.fam_push_status() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select case when private.my_mid() is null then null else jsonb_build_object(
+    'ready',   exists (select 1 from private.push_config where id = 1 and public_key is not null),
+    'devices', (select count(*) from public.push_subs s join public.members m on m.id = s.member_id and m.user_id = s.user_id
+                 where s.member_id = private.my_mid()),
+    'debt',    coalesce((select notify_debt from public.member_prefs where member_id = private.my_mid()), true),
+    'loc',     coalesce((select notify_loc from public.member_prefs where member_id = private.my_mid()), true)) end
+$$;
+
+-- p: {debt?: bool, loc?: bool}
+create or replace function public.fam_prefs_set(p jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid();
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  insert into public.member_prefs as mp (member_id, notify_debt, notify_loc)
+  values (v_me, coalesce((p ->> 'debt')::boolean, true), coalesce((p ->> 'loc')::boolean, true))
+  on conflict (member_id) do update set
+    notify_debt = coalesce((p ->> 'debt')::boolean, mp.notify_debt),
+    notify_loc  = coalesce((p ->> 'loc')::boolean, mp.notify_loc);
+end $$;
+
+-- ส่งแจ้งเตือนทดสอบหาตัวเอง — คืน false ถ้ายังไม่มีเครื่องที่รับ
+create or replace function public.fam_push_test() returns boolean
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid();
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if (select count(*) from public.push_outbox where member_id = v_me and kind = 'test' and at > now() - interval '10 minutes') >= 3 then
+    raise exception 'ทดสอบบ่อยไป รอสัก 10 นาที' using errcode = 'P0001';
+  end if;
+  perform private.notify(v_me, 'test', 'ทดสอบแจ้งเตือน — เครื่องนี้รับได้แล้ว', './#me', 'test');
+  return exists (select 1 from public.push_outbox where member_id = v_me and kind = 'test' and at = now());
+end $$;
+
+-- ทุกเช้า 9 โมง (supabase/server.sql): ถึงวันผ่อน / มีรายการรอยืนยันค้างตั้งแต่ 3 วัน (เตือนซ้ำทุก 3 วัน)
+create or replace function private.daily_reminders() returns integer
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_today date := private.bkk_today();
+  v_month date := date_trunc('month', v_today)::date;
+  v_last int := extract(day from (date_trunc('month', v_today) + interval '1 month - 1 day'))::int;
+  n int := 0;
+  r record;
+begin
+  for r in
+    select d.id, d.borrower, d.plan_amount,
+      coalesce(sum(e.amount) filter (where e.kind = 'borrow'), 0) - coalesce(sum(e.amount) filter (where e.kind = 'repay'), 0) as bal,
+      coalesce(sum(e.amount) filter (where e.kind = 'repay' and e.on_date >= v_month), 0) as paid
+    from public.debts d left join public.debt_entries e on e.debt_id = d.id
+    where not d.closed and d.plan_amount is not null and d.plan_day is not null
+      and least(d.plan_day::int, v_last) = extract(day from v_today)::int
+    group by d.id
+  loop
+    if least(r.plan_amount - r.paid, r.bal) > 0 then
+      perform private.notify(r.borrower, 'debt', 'ถึงวันผ่อนตามแผนแล้ว', './#debt/' || r.id, 'plan-' || r.id);
+      n := n + 1;
+    end if;
+  end loop;
+  for r in
+    select x.who, count(*) as c, min(x.d) as first_d from (
+      select case when e.created_by = d.lender then d.borrower else d.lender end as who,
+             ((e.at at time zone 'UTC') + interval '7 hours')::date as d
+      from public.debt_entries e join public.debts d on d.id = e.debt_id
+      where e.ok_at is null) x
+    where x.d <= v_today - 3
+    group by x.who
+  loop
+    if (v_today - r.first_d) % 3 = 0 then
+      perform private.notify(r.who, 'debt', 'มีรายการรอคุณยืนยัน ' || r.c || ' รายการ', './#home', 'pending');
+      n := n + 1;
+    end if;
+  end loop;
+  return n;
+end $$;
+
+-- ════════════════════════════════════════════════════════════════════════════
+--  ตำแหน่ง
+--   • แชร์หรือไม่ + ให้ใครเห็น เจ้าของเลือกเองทีละคน (ผู้ดูแลก็ไม่เห็นโดยอัตโนมัติ)
+--   • เก็บแค่ตำแหน่งล่าสุดคนละ 1 แถว ไม่เก็บเส้นทาง ปิดแชร์ / หยุดชั่วคราว = ลบทันที เก่าเกิน 24 ชม. ลบเอง
+--   • อ่าน / เขียนผ่าน fam_loc_* fam_place_* เท่านั้น
+-- ════════════════════════════════════════════════════════════════════════════
+create table if not exists public.loc_share (
+  member_id    uuid primary key references public.members (id) on delete cascade,
+  sharing      boolean not null default false,
+  paused_until timestamptz,
+  at           timestamptz not null default now()
+);
+
+create table if not exists public.loc_viewers (
+  member_id uuid not null references public.members (id) on delete cascade,   -- เจ้าของตำแหน่ง
+  viewer_id uuid not null references public.members (id) on delete cascade,   -- คนที่เห็นได้
+  seen_at   timestamptz,                                                        -- เปิดดูล่าสุด (เจ้าของเห็น)
+  primary key (member_id, viewer_id),
+  check (member_id <> viewer_id)
+);
+create index if not exists loc_viewers_viewer on public.loc_viewers (viewer_id);
+
+create table if not exists public.locations (
+  member_id uuid primary key references public.members (id) on delete cascade,
+  lat       double precision not null check (lat between -90 and 90),
+  lng       double precision not null check (lng between -180 and 180),
+  acc       real check (acc is null or acc between 0 and 100000),
+  status    text check (status in ('leave', 'arrive')),
+  status_at timestamptz,
+  at        timestamptz not null default now()
+);
+
+create table if not exists public.places (
+  id       uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references public.members (id) on delete cascade,
+  name     text not null check (length(name) between 1 and 30),
+  lat      double precision not null check (lat between -90 and 90),
+  lng      double precision not null check (lng between -180 and 180),
+  radius   integer not null default 200 check (radius between 50 and 2000),
+  at       timestamptz not null default now()
+);
+create index if not exists places_owner on public.places (owner_id);
+
+create table if not exists public.loc_pings (
+  id          bigint generated always as identity primary key,
+  from_id     uuid not null references public.members (id) on delete cascade,
+  to_id       uuid not null references public.members (id) on delete cascade,
+  at          timestamptz not null default now(),
+  answered_at timestamptz
+);
+create index if not exists loc_pings_to on public.loc_pings (to_id, at);
+create index if not exists loc_pings_from on public.loc_pings (from_id, to_id, at);
+
+alter table public.loc_share enable row level security;
+alter table public.loc_viewers enable row level security;
+alter table public.locations enable row level security;
+alter table public.places enable row level security;
+alter table public.loc_pings enable row level security;
+revoke all on public.loc_share, public.loc_viewers, public.locations, public.places, public.loc_pings from anon, authenticated;
+
+-- ทุก 10 นาที (supabase/server.sql): ลบของเก่า + ปลุกตัวส่งถ้ายังมีค้าง
+create or replace function private.housekeeping() returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  delete from public.locations where at < now() - interval '24 hours';
+  delete from public.loc_pings where at < now() - interval '7 days';
+  delete from public.push_outbox where (sent_at is not null and sent_at < now() - interval '7 days') or at < now() - interval '2 days';
+  delete from public.push_subs where fails >= 5;
+  delete from public.invite_fails where at < now() - interval '1 day';
+  if exists (select 1 from public.push_outbox where sent_at is null and tries < 3 and at > now() - interval '1 day') then
+    perform private.push_kick();
+  end if;
+end $$;
+
+create or replace function private.loc_on(p_member uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select exists (select 1 from public.loc_share s join public.members m on m.id = s.member_id
+                  where s.member_id = p_member and s.sharing and m.active and m.user_id is not null
+                    and (s.paused_until is null or s.paused_until <= now()))
+$$;
+
+create or replace function private.can_see_loc(p_owner uuid, p_viewer uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select private.loc_on(p_owner) and exists (
+    select 1 from public.loc_viewers v join public.members m on m.id = v.viewer_id
+     where v.member_id = p_owner and v.viewer_id = p_viewer and m.active)
+$$;
+
+-- ระยะทางเป็นเมตร (สูตร haversine)
+create or replace function private.dist_m(lat1 float8, lng1 float8, lat2 float8, lng2 float8) returns float8
+language sql immutable set search_path = '' as $$
+  select 12742000 * asin(least(1, sqrt(power(sin(radians(lat2 - lat1) / 2), 2) +
+         cos(radians(lat1)) * cos(radians(lat2)) * power(sin(radians(lng2 - lng1) / 2), 2))))
+$$;
+
+-- ชื่อที่ประจำของเจ้าของ ถ้าตำแหน่งอยู่ในรัศมี
+create or replace function private.place_of(p_owner uuid, p_lat float8, p_lng float8) returns text
+language sql stable security definer set search_path = '' as $$
+  select name from public.places
+   where owner_id = p_owner and p_lat is not null and private.dist_m(lat, lng, p_lat, p_lng) <= radius
+   order by private.dist_m(lat, lng, p_lat, p_lng) limit 1
+$$;
+
+-- ของฉัน: แชร์อยู่ไหม ให้ใครเห็น ตำแหน่งล่าสุด ที่ประจำ คนที่ขอตำแหน่ง
+create or replace function public.fam_loc_me() returns jsonb
+language plpgsql stable security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid();
+begin
+  if v_me is null then return null; end if;
+  return jsonb_build_object(
+    'sharing', coalesce((select sharing from public.loc_share where member_id = v_me), false),
+    'paused_until', (select paused_until from public.loc_share where member_id = v_me and paused_until > now()),
+    'viewers', coalesce((select jsonb_agg(jsonb_build_object('id', v.viewer_id, 'seen_at', v.seen_at) order by m.at)
+                 from public.loc_viewers v join public.members m on m.id = v.viewer_id
+                where v.member_id = v_me and m.active), '[]'::jsonb),
+    'loc', (select jsonb_build_object('lat', l.lat, 'lng', l.lng, 'acc', l.acc, 'at', l.at, 'status', l.status,
+                     'status_at', l.status_at, 'place', private.place_of(v_me, l.lat, l.lng))
+              from public.locations l where l.member_id = v_me),
+    'places', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'name', name, 'lat', lat, 'lng', lng, 'radius', radius) order by at)
+                from public.places where owner_id = v_me), '[]'::jsonb),
+    'pings', coalesce((select jsonb_agg(jsonb_build_object('from', x.from_id, 'at', x.at,
+                 'viewer', exists (select 1 from public.loc_viewers v where v.member_id = v_me and v.viewer_id = x.from_id)) order by x.at desc)
+                from (select from_id, max(at) as at from public.loc_pings
+                       where to_id = v_me and answered_at is null and at > now() - interval '2 hours'
+                       group by from_id) x
+                join public.members m on m.id = x.from_id and m.active), '[]'::jsonb));
+end $$;
+
+-- คนอื่น: ตำแหน่งของคนที่แชร์ให้ฉัน (people) + คนที่ยังไม่ได้แชร์ให้ฉัน (others — ขอตำแหน่งได้)
+create or replace function public.fam_loc_list() returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid(); v jsonb;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  update public.loc_viewers set seen_at = now()
+   where viewer_id = v_me and (seen_at is null or seen_at < now() - interval '1 minute') and private.loc_on(member_id);
+  select jsonb_build_object(
+    'people', coalesce((select jsonb_agg(jsonb_build_object(
+        'id', m.id, 'lat', l.lat, 'lng', l.lng, 'acc', l.acc, 'at', l.at, 'status', l.status, 'status_at', l.status_at,
+        'place', private.place_of(m.id, l.lat, l.lng)) order by m.at)
+      from public.members m left join public.locations l on l.member_id = m.id
+      where m.id <> v_me and private.can_see_loc(m.id, v_me)), '[]'::jsonb),
+    'others', coalesce((select jsonb_agg(m.id order by m.at) from public.members m
+      where m.id <> v_me and m.active and m.user_id is not null and not private.can_see_loc(m.id, v_me)), '[]'::jsonb))
+  into v;
+  return v;
+end $$;
+
+-- p: {sharing?: bool, pause_minutes?: int (0 = เลิกหยุด), viewers?: [member id]}
+create or replace function public.fam_loc_share(p jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid(); v_min int; v_ids uuid[];
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  insert into public.loc_share (member_id) values (v_me) on conflict (member_id) do nothing;
+  if p ? 'viewers' then
+    if jsonb_typeof(p -> 'viewers') <> 'array' then raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001'; end if;
+    select coalesce(array_agg((x #>> '{}')::uuid), '{}') into v_ids from jsonb_array_elements(p -> 'viewers') x;
+    delete from public.loc_viewers where member_id = v_me and viewer_id <> all (v_ids);
+    insert into public.loc_viewers (member_id, viewer_id)
+    select v_me, m.id from public.members m
+     where m.id = any (v_ids) and m.id <> v_me and m.active and m.user_id is not null
+    on conflict do nothing;
+  end if;
+  if p ? 'sharing' then
+    update public.loc_share set sharing = coalesce((p ->> 'sharing')::boolean, false), paused_until = null, at = now()
+     where member_id = v_me;
+    if not coalesce((p ->> 'sharing')::boolean, false) then delete from public.locations where member_id = v_me; end if;
+  end if;
+  if p ? 'pause_minutes' then
+    v_min := least(greatest(coalesce((p ->> 'pause_minutes')::int, 0), 0), 24 * 60);
+    update public.loc_share set paused_until = case when v_min = 0 then null else now() + make_interval(mins => v_min) end, at = now()
+     where member_id = v_me;
+    if v_min > 0 then delete from public.locations where member_id = v_me; end if;
+  end if;
+end $$;
+
+-- p: {lat, lng, acc?, status?: 'leave'|'arrive', reply?: bool}
+--   status = แจ้งทุกคนที่เห็น · reply = ตอบคนที่ขอตำแหน่ง · ส่งอัตโนมัติถี่กว่า 10 วินาทีไม่บันทึก
+create or replace function public.fam_loc_update(p jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_me uuid := private.my_mid();
+  v_lat float8 := nullif(p ->> 'lat', '')::float8;
+  v_lng float8 := nullif(p ->> 'lng', '')::float8;
+  v_acc real := least(greatest(nullif(p ->> 'acc', '')::real, 0), 100000);
+  v_status text := nullif(p ->> 'status', '');
+  v_reply boolean := coalesce((p ->> 'reply')::boolean, false);
+  v_prev public.locations;
+  v_had boolean;
+  v_name text;
+  r record;
+  n int := 0;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if not private.loc_on(v_me) then raise exception 'ยังไม่ได้เปิดแชร์ตำแหน่ง' using errcode = 'P0001'; end if;
+  if v_lat is null or v_lng is null or v_lat not between -90 and 90 or v_lng not between -180 and 180 then
+    raise exception 'ตำแหน่งไม่ถูกต้อง' using errcode = 'P0001';
+  end if;
+  if v_status is not null and v_status not in ('leave', 'arrive') then raise exception 'สถานะไม่ถูกต้อง' using errcode = 'P0001'; end if;
+  select * into v_prev from public.locations where member_id = v_me;
+  v_had := found;
+  if v_had and v_status is null and not v_reply and v_prev.at > now() - interval '10 seconds' then
+    return jsonb_build_object('saved', false, 'told', 0);
+  end if;
+  insert into public.locations as l (member_id, lat, lng, acc, status, status_at, at)
+  values (v_me, v_lat, v_lng, v_acc, v_status, case when v_status is not null then now() end, now())
+  on conflict (member_id) do update set lat = excluded.lat, lng = excluded.lng, acc = excluded.acc, at = now(),
+    status = coalesce(excluded.status, l.status), status_at = coalesce(excluded.status_at, l.status_at);
+  v_name := private.mname(v_me);
+  if v_status is not null and not (v_had and v_prev.status is not distinct from v_status and v_prev.status_at > now() - interval '2 minutes') then
+    for r in select v.viewer_id from public.loc_viewers v join public.members m on m.id = v.viewer_id and m.active
+              where v.member_id = v_me loop
+      perform private.notify(r.viewer_id, 'loc', v_name || case v_status when 'leave' then ' ออกเดินทางแล้ว' else ' ถึงแล้ว' end,
+        './#loc', 'st-' || v_me);
+      n := n + 1;
+    end loop;
+  end if;
+  if v_reply then
+    for r in select distinct from_id from public.loc_pings
+              where to_id = v_me and answered_at is null and at > now() - interval '2 hours' loop
+      if private.can_see_loc(v_me, r.from_id) then
+        perform private.notify(r.from_id, 'loc', v_name || ' ส่งตำแหน่งให้แล้ว', './#loc', 'reply-' || v_me);
+        n := n + 1;
+      end if;
+    end loop;
+    update public.loc_pings set answered_at = now() where to_id = v_me and answered_at is null;
+  end if;
+  return jsonb_build_object('saved', true, 'told', n);
+end $$;
+
+-- ขอตำแหน่ง: อีกฝ่ายได้แจ้งเตือน แตะครั้งเดียวส่งตำแหน่งกลับ (ขอคนเดิมได้ทุก 5 นาที)
+create or replace function public.fam_loc_ping(p_to uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid();
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if p_to is null or p_to = v_me or not exists (select 1 from public.members where id = p_to and active and user_id is not null) then
+    raise exception 'ขอตำแหน่งคนนี้ไม่ได้' using errcode = 'P0001';
+  end if;
+  if exists (select 1 from public.loc_pings where from_id = v_me and to_id = p_to and at > now() - interval '5 minutes') then
+    raise exception 'เพิ่งขอไป รอสัก 5 นาทีค่อยขออีกครั้ง' using errcode = 'P0001';
+  end if;
+  insert into public.loc_pings (from_id, to_id) values (v_me, p_to);
+  perform private.notify(p_to, 'loc', private.mname(v_me) || ' ขอดูตำแหน่งของคุณ', './#loc', 'ping-' || v_me);
+end $$;
+
+-- ที่ประจำ (บ้าน ที่ทำงาน) ของฉัน — p: {id?, name, lat?, lng?, radius?}
+create or replace function public.fam_place_save(p jsonb) returns uuid
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_me uuid := private.my_mid();
+  v_id uuid := nullif(p ->> 'id', '')::uuid;
+  v_name text := left(trim(coalesce(p ->> 'name', '')), 30);
+  v_lat float8 := nullif(p ->> 'lat', '')::float8;
+  v_lng float8 := nullif(p ->> 'lng', '')::float8;
+  v_r int := coalesce(nullif(p ->> 'radius', '')::int, 200);
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if v_name = '' then raise exception 'ตั้งชื่อที่ก่อน เช่น บ้าน' using errcode = 'P0001'; end if;
+  if v_r not between 50 and 2000 then raise exception 'รัศมีต้องอยู่ระหว่าง 50–2,000 เมตร' using errcode = 'P0001'; end if;
+  if (v_lat is null) <> (v_lng is null) or v_lat not between -90 and 90 or v_lng not between -180 and 180 then
+    raise exception 'ตำแหน่งไม่ถูกต้อง' using errcode = 'P0001';
+  end if;
+  if v_id is null then
+    if v_lat is null then raise exception 'ยังไม่มีตำแหน่ง' using errcode = 'P0001'; end if;
+    if (select count(*) from public.places where owner_id = v_me) >= 20 then
+      raise exception 'มีที่ประจำครบ 20 ที่แล้ว' using errcode = 'P0001';
+    end if;
+    insert into public.places (owner_id, name, lat, lng, radius) values (v_me, v_name, v_lat, v_lng, v_r) returning id into v_id;
+  else
+    update public.places set name = v_name, radius = v_r, lat = coalesce(v_lat, lat), lng = coalesce(v_lng, lng)
+     where id = v_id and owner_id = v_me;
+    if not found then raise exception 'ไม่พบที่นี้' using errcode = 'P0001'; end if;
+  end if;
+  return v_id;
+end $$;
+
+create or replace function public.fam_place_delete(p_id uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  delete from public.places where id = p_id and owner_id = private.my_mid();
+  if not found then raise exception 'ไม่พบที่นี้' using errcode = 'P0001'; end if;
+end $$;
+
+-- ── สิทธิ์เรียกฟังก์ชัน (แจ้งเตือน + ตำแหน่ง) ─────────────────────────────────────
+revoke all on function private.bkk_today(), private.mname(uuid), private.push_kick(), private.outbox_kick(),
+  private.notify(uuid, text, text, text, text), private.daily_reminders(), private.housekeeping(),
+  private.loc_on(uuid), private.can_see_loc(uuid, uuid), private.dist_m(float8, float8, float8, float8),
+  private.place_of(uuid, float8, float8)
+  from public, anon, authenticated;
+revoke execute on function
+  public.fam_push_key(), public.fam_push_save(jsonb), public.fam_push_delete(text), public.fam_push_status(),
+  public.fam_prefs_set(jsonb), public.fam_push_test(),
+  public.fam_loc_me(), public.fam_loc_list(), public.fam_loc_share(jsonb), public.fam_loc_update(jsonb),
+  public.fam_loc_ping(uuid), public.fam_place_save(jsonb), public.fam_place_delete(uuid)
+  from public, anon;
+grant execute on function
+  public.fam_push_key(), public.fam_push_save(jsonb), public.fam_push_delete(text), public.fam_push_status(),
+  public.fam_prefs_set(jsonb), public.fam_push_test(),
+  public.fam_loc_me(), public.fam_loc_list(), public.fam_loc_share(jsonb), public.fam_loc_update(jsonb),
+  public.fam_loc_ping(uuid), public.fam_place_save(jsonb), public.fam_place_delete(uuid)
+  to authenticated;

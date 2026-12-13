@@ -306,3 +306,273 @@ test('รหัสเชิญ: ใส่ผิดเกิน 20 ครั้�
   await as('phone');
   assert.equal((await one('select public.fam_redeem($1)', [inv.code])).ok, true);
 });
+
+// ── แจ้งเตือน + ตำแหน่ง ────────────────────────────────────────────────────────
+const SUB = (n) => ({ endpoint: 'https://push.example.com/send/' + n + 'x'.repeat(20), p256dh: 'B' + 'A'.repeat(86), auth: 'a'.repeat(22), label: 'มือถือ' });
+
+async function family() {
+  const t = await setup();
+  const { as, q, one } = t;
+  await as('gun'); await q("select public.fam_claim_first('กัน')");
+  for (const [who, name] of [['mom', 'แม่'], ['sis', 'เบียร์']]) {
+    await as(who); await q('select public.fam_request($1)', [name]);
+    await as('gun'); await q('select public.fam_approve($1)', [U[who]]);
+  }
+  const ids = {};
+  for (const m of (await one('select public.fam_me()')).members) ids[{ 'กัน': 'gun', 'แม่': 'mom', 'เบียร์': 'sis' }[m.name]] = m.id;
+  const outbox = async () => { await as('owner'); return q('select member_id, kind, body, url from public.push_outbox order by id'); };
+  return { ...t, ids, outbox };
+}
+
+test('แจ้งเตือน: เข้าคิวเฉพาะคนที่เปิดรับ / ไม่มียอดเงิน / ปิดได้ / อ่านคิวตรงไม่ได้', async () => {
+  const { as, q, one, err, ids, outbox } = await family();
+  assert.equal((await outbox()).length, 0); // ยังไม่มีใครเปิดรับ
+
+  // คนนอก / ยังไม่ได้อยู่ในบ้าน เปิดรับไม่ได้ · ข้อมูลเครื่องแปลก ๆ ไม่รับ
+  await as('anon');
+  assert.match(await err('select public.fam_push_save($1)', [SUB(1)]), /permission denied/);
+  await as('out');
+  assert.match(await err('select public.fam_push_save($1)', [SUB(1)]), /ยังไม่ได้อยู่ในบ้าน/);
+  await as('gun');
+  assert.match(await err('select public.fam_push_save($1)', [{ ...SUB(1), endpoint: 'http://evil/x' }]), /ไม่ถูกต้อง/);
+  assert.match(await err('select public.fam_push_save($1)', [{ ...SUB(1), p256dh: 'short' }]), /ไม่ถูกต้อง/);
+  await q('select public.fam_push_save($1)', [SUB('gun')]);
+  await q('select public.fam_push_save($1)', [SUB('gun')]); // สมัครซ้ำเครื่องเดิม = แถวเดิม
+  assert.equal((await one('select public.fam_push_status()')).devices, 1);
+  assert.equal(await one('select public.fam_push_key()'), null); // ตัวส่งยังไม่เคยทำงาน
+
+  // อ่าน / เขียนตาราง / เรียกตัวเข้าคิวเองไม่ได้
+  for (const t of ['public.push_subs', 'public.push_outbox', 'public.member_prefs', 'private.push_config'])
+    assert.match(await err(`select * from ${t}`), /permission denied/);
+  assert.match(await err("select private.notify($1, 'test', 'x')", [ids.mom]), /permission denied/);
+  assert.match(await err("insert into public.push_outbox (member_id, kind, title, body) values ($1, 'test', 'x', 'y')", [ids.mom]), /permission denied/);
+
+  // มีคนขอเข้าบ้าน → ผู้ดูแลได้แจ้งเตือน
+  await as('out'); await q("select public.fam_request('ป้า')");
+  let ob = await outbox();
+  assert.equal(ob.length, 1);
+  assert.equal(ob[0].member_id, ids.gun);
+  assert.equal(ob[0].kind, 'family');
+
+  // หนี้: กันยืมเบียร์ → เบียร์เปิดรับแล้วได้แจ้ง "รอยืนยัน" (ไม่มียอดเงินในข้อความ)
+  await as('sis'); await q('select public.fam_push_save($1)', [SUB('sis')]);
+  await as('gun');
+  const debt = await one('select public.fam_debt_save($1)', [{ other: ids.sis, i_am: 'borrower', first_amount: 12345, plan_amount: 1000, plan_day: 1 }]);
+  ob = await outbox();
+  assert.equal(ob.length, 2);
+  assert.equal(ob[1].member_id, ids.sis);
+  assert.match(ob[1].body, /รอคุณยืนยัน/);
+  assert.doesNotMatch(ob.map(o => o.body).join(' '), /\d{3}/);
+  assert.equal(ob[1].url, './#debt/' + debt);
+
+  await as('gun');
+  const e2 = await one('select public.fam_entry_save($1)', [{ debt_id: debt, kind: 'repay', amount: 500, on_date: '2026-12-01' }]);
+  ob = await outbox();
+  assert.equal(ob.length, 3);
+  assert.equal(ob[2].member_id, ids.sis);
+
+  // เบียร์ยืนยัน → กันได้แจ้ง · ยกเลิกแล้วยืนยันซ้ำ ไม่แจ้งซ้ำตอนยกเลิก
+  await as('sis'); await q('select public.fam_entry_ok($1, true)', [e2]);
+  ob = await outbox();
+  assert.equal(ob.length, 4);
+  assert.equal(ob[3].member_id, ids.gun);
+  assert.match(ob[3].body, /ยืนยันรายการแล้ว/);
+  await as('sis'); await q('select public.fam_entry_ok($1, false)', [e2]);
+  assert.equal((await outbox()).length, 4);
+
+  // กันปิดแจ้งเตือนเรื่องหนี้ → ยืนยันอีกครั้งไม่เข้าคิว
+  await as('gun'); await q('select public.fam_prefs_set($1)', [{ debt: false }]);
+  assert.equal((await one('select public.fam_push_status()')).debt, false);
+  assert.equal((await one('select public.fam_push_status()')).loc, true);
+  await as('sis'); await q('select public.fam_entry_ok($1, true)', [e2]);
+  assert.equal((await outbox()).length, 4);
+
+  // ทดสอบแจ้งเตือนหาตัวเอง ได้ 3 ครั้งใน 10 นาที
+  await as('gun');
+  for (let i = 0; i < 3; i++) assert.equal(await one('select public.fam_push_test()'), true);
+  assert.match(await err('select public.fam_push_test()'), /บ่อยไป/);
+  await as('mom');
+  assert.equal(await one('select public.fam_push_test()'), false); // แม่ยังไม่เปิดรับ
+
+  // ถึงวันผ่อน (ทุกเช้า) → คนยืมได้แจ้ง · ผ่อนครบเดือนนี้แล้วไม่แจ้ง
+  await as('gun'); await q('select public.fam_prefs_set($1)', [{ debt: true }]);
+  await as('owner');
+  await q("update public.debts set plan_day = extract(day from private.bkk_today()) where id = $1", [debt]);
+  let before = (await outbox()).length;
+  await as('owner');
+  assert.equal(await one('select private.daily_reminders()'), 1);
+  ob = await outbox();
+  assert.equal(ob.length, before + 1);
+  assert.equal(ob.at(-1).member_id, ids.gun);
+  assert.match(ob.at(-1).body, /ถึงวันผ่อน/);
+  await as('owner');
+  await q("insert into public.debt_entries (debt_id, kind, amount, on_date, created_by) values ($1, 'repay', 1000, private.bkk_today(), $2)", [debt, ids.gun]);
+  await q("update public.debt_entries set at = now() where debt_id = $1", [debt]);
+  assert.equal(await one('select private.daily_reminders()'), 0);
+
+  // รายการรอยืนยันค้าง 3 วัน → เตือนคนที่ต้องกดยืนยัน
+  await q("update public.debt_entries set at = now() - interval '3 days 1 hour' where debt_id = $1 and ok_at is null and created_by = $2", [debt, ids.gun]);
+  before = (await outbox()).length;
+  await as('owner');
+  assert.equal(await one('select private.daily_reminders()'), 1);
+  ob = await outbox();
+  assert.equal(ob.at(-1).member_id, ids.sis);
+  assert.match(ob.at(-1).body, /รอคุณยืนยัน \d รายการ/);
+
+  // ลบเครื่องตัวเองได้ · ลบเครื่องคนอื่นไม่ได้
+  await as('mom'); await q('select public.fam_push_delete($1)', [SUB('sis').endpoint]);
+  await as('sis'); assert.equal((await one('select public.fam_push_status()')).devices, 1);
+  await q('select public.fam_push_delete($1)', [SUB('sis').endpoint]);
+  assert.equal((await one('select public.fam_push_status()')).devices, 0);
+
+  // ตัวปลุกตัวส่งไม่มี pg_net ก็ไม่พัง / งานทุก 10 นาทีลบของเก่า
+  await as('owner');
+  await q("update public.push_outbox set sent_at = now() - interval '8 days'");
+  await q('select private.housekeeping()');
+  assert.equal((await outbox()).length, 0);
+});
+
+test('ตำแหน่ง: เห็นเฉพาะคนที่เจ้าของเลือก / ผู้ดูแลก็ไม่เห็น / ปิด-หยุดแล้วลบทันที', async () => {
+  const { as, q, one, err, ids, outbox } = await family();
+  const BKK = { lat: 13.7563, lng: 100.5018 };
+
+  await as('anon');
+  assert.match(await err('select public.fam_loc_list()'), /permission denied/);
+  await as('out');
+  assert.match(await err('select public.fam_loc_list()'), /ยังไม่ได้อยู่ในบ้าน/);
+  assert.equal(await one('select public.fam_loc_me()'), null);
+
+  // เริ่มต้น: ไม่มีใครแชร์ · ส่งตำแหน่งก่อนเปิดแชร์ไม่ได้
+  await as('mom');
+  let list = await one('select public.fam_loc_list()');
+  assert.deepEqual(list.people, []);
+  assert.deepEqual(new Set(list.others), new Set([ids.gun, ids.sis]));
+  await as('gun');
+  assert.match(await err('select public.fam_loc_update($1)', [BKK]), /ยังไม่ได้เปิดแชร์/);
+  assert.equal((await one('select public.fam_loc_me()')).sharing, false);
+
+  // กันแชร์ให้แม่คนเดียว (ใส่คนนอก / ตัวเองมาด้วย = ไม่สน)
+  await q('select public.fam_loc_share($1)', [{ sharing: true, viewers: [ids.mom, ids.gun, '44444444-4444-4444-8444-444444444444'] }]);
+  let me = await one('select public.fam_loc_me()');
+  assert.equal(me.sharing, true);
+  assert.deepEqual(me.viewers.map(v => v.id), [ids.mom]);
+  assert.equal((await one('select public.fam_loc_update($1)', [{ ...BKK, acc: 15 }])).saved, true);
+  assert.equal((await one('select public.fam_loc_update($1)', [BKK])).saved, false); // ถี่เกิน 10 วินาที ไม่บันทึก
+
+  await as('mom');
+  list = await one('select public.fam_loc_list()');
+  assert.equal(list.people.length, 1);
+  assert.equal(list.people[0].id, ids.gun);
+  assert.equal(list.people[0].lat, BKK.lat);
+  assert.deepEqual(list.others, [ids.sis]);
+  await as('sis');
+  list = await one('select public.fam_loc_list()');
+  assert.deepEqual(list.people, []);
+  assert.ok(list.others.includes(ids.gun));
+
+  // เจ้าของเห็นว่าใครเปิดดูล่าสุด
+  await as('gun');
+  assert.ok((await one('select public.fam_loc_me()')).viewers[0].seen_at);
+
+  // แม่แชร์ให้เบียร์ — ผู้ดูแล (กัน) ไม่เห็นแม่
+  await as('mom');
+  await q('select public.fam_loc_share($1)', [{ sharing: true, viewers: [ids.sis] }]);
+  await q('select public.fam_loc_update($1)', [{ lat: 13.8, lng: 100.6 }]);
+  await as('gun');
+  list = await one('select public.fam_loc_list()');
+  assert.deepEqual(list.people, []);
+  await as('sis');
+  assert.equal((await one('select public.fam_loc_list()')).people[0].id, ids.mom);
+
+  // อ่านตารางตรงไม่ได้ทุกตาราง
+  for (const t of ['locations', 'loc_share', 'loc_viewers', 'places', 'loc_pings'])
+    assert.match(await err(`select * from public.${t}`), /permission denied/);
+  assert.match(await err("update public.loc_share set sharing = true"), /permission denied/);
+
+  // ที่ประจำ: อยู่ในรัศมี = เห็นชื่อที่ · ออกไป 5 กม. = ไม่มีชื่อ
+  await as('gun');
+  assert.match(await err('select public.fam_place_save($1)', [{ name: '', ...BKK }]), /ตั้งชื่อ/);
+  assert.match(await err('select public.fam_place_save($1)', [{ name: 'บ้าน', ...BKK, radius: 10 }]), /รัศมี/);
+  const home = await one('select public.fam_place_save($1)', [{ name: 'บ้าน', lat: BKK.lat + 0.001, lng: BKK.lng, radius: 200 }]);
+  await as('mom');
+  assert.equal((await one('select public.fam_loc_list()')).people[0].place, 'บ้าน');
+  await as('sis');
+  assert.match(await err('select public.fam_place_delete($1)', [home]), /ไม่พบ/); // ลบของคนอื่นไม่ได้
+  await as('owner'); await q("update public.locations set at = now() - interval '1 minute'");
+  await as('gun');
+  await q('select public.fam_loc_update($1)', [{ lat: BKK.lat + 0.05, lng: BKK.lng }]);
+  await as('mom');
+  assert.equal((await one('select public.fam_loc_list()')).people[0].place, null);
+
+  // ออกเดินทาง → แม่ (เปิดรับ) ได้แจ้ง ไม่มีพิกัดในข้อความ · กดซ้ำใน 2 นาทีไม่แจ้งซ้ำ
+  await as('mom'); await q('select public.fam_push_save($1)', [SUB('mom')]);
+  await as('gun');
+  assert.equal((await one('select public.fam_loc_update($1)', [{ ...BKK, status: 'leave' }])).told, 1);
+  assert.equal((await one('select public.fam_loc_update($1)', [{ ...BKK, status: 'leave' }])).told, 0);
+  let ob = await outbox();
+  assert.equal(ob.length, 1);
+  assert.equal(ob[0].member_id, ids.mom);
+  assert.match(ob[0].body, /กัน ออกเดินทางแล้ว/);
+  assert.doesNotMatch(ob[0].body, /\d/);
+  await as('mom'); await q('select public.fam_prefs_set($1)', [{ loc: false }]);
+  await as('gun');
+  assert.equal((await one('select public.fam_loc_update($1)', [{ ...BKK, status: 'arrive' }])).told, 1); // นับคนที่ควรได้ แต่แม่ปิดไว้
+  assert.equal((await outbox()).length, 1);
+  await as('mom'); await q('select public.fam_prefs_set($1)', [{ loc: true }]);
+
+  // ขอตำแหน่ง: เบียร์ขอกัน (ยังไม่ได้เป็นคนที่เห็น) → กันเห็นคำขอ → เพิ่มเบียร์ + ส่งกลับ
+  await as('sis'); await q('select public.fam_push_save($1)', [SUB('sis2')]);
+  await q('select public.fam_loc_ping($1)', [ids.gun]);
+  assert.match(await err('select public.fam_loc_ping($1)', [ids.gun]), /5 นาที/);
+  assert.match(await err('select public.fam_loc_ping($1)', [ids.sis]), /ไม่ได้/);
+  await as('gun');
+  me = await one('select public.fam_loc_me()');
+  assert.equal(me.pings.length, 1);
+  assert.equal(me.pings[0].from, ids.sis);
+  assert.equal(me.pings[0].viewer, false);
+  await q('select public.fam_loc_share($1)', [{ viewers: [ids.mom, ids.sis] }]);
+  assert.equal((await one('select public.fam_loc_update($1)', [{ ...BKK, reply: true }])).told, 1);
+  assert.equal((await one('select public.fam_loc_me()')).pings.length, 0);
+  ob = await outbox();
+  assert.match(ob.at(-1).body, /กัน ส่งตำแหน่งให้แล้ว/);
+  assert.equal(ob.at(-1).member_id, ids.sis);
+  await as('sis');
+  assert.ok((await one('select public.fam_loc_list()')).people.some(p => p.id === ids.gun));
+
+  // หยุดชั่วคราว 1 ชม. → ลบตำแหน่งทันที ไม่มีใครเห็น ส่งไม่ได้ · เลิกหยุด = กลับมาส่งได้
+  await as('gun');
+  await q('select public.fam_loc_share($1)', [{ pause_minutes: 60 }]);
+  assert.ok((await one('select public.fam_loc_me()')).paused_until);
+  assert.match(await err('select public.fam_loc_update($1)', [BKK]), /ยังไม่ได้เปิดแชร์/);
+  await as('mom');
+  assert.ok(!(await one('select public.fam_loc_list()')).people.some(p => p.id === ids.gun));
+  await as('owner');
+  assert.equal(await one('select count(*)::int from public.locations where member_id = $1', [ids.gun]), 0);
+  await as('gun');
+  await q('select public.fam_loc_share($1)', [{ pause_minutes: 0 }]);
+  assert.equal((await one('select public.fam_loc_update($1)', [BKK])).saved, true);
+
+  // เอาเบียร์ออกจากคนที่เห็น → เบียร์ไม่เห็นทันที
+  await q('select public.fam_loc_share($1)', [{ viewers: [ids.mom] }]);
+  await as('sis');
+  assert.ok(!(await one('select public.fam_loc_list()')).people.some(p => p.id === ids.gun));
+
+  // ปิดแชร์ → ลบทันที
+  await as('gun');
+  await q('select public.fam_loc_share($1)', [{ sharing: false }]);
+  await as('owner');
+  assert.equal(await one('select count(*)::int from public.locations where member_id = $1', [ids.gun]), 0);
+
+  // ผู้ดูแลปิดใช้งานแม่ → ตำแหน่งแม่ไม่โผล่ให้ใครเห็น
+  await as('gun');
+  const momRow = (await one('select public.fam_me()')).members.find(m => m.id === ids.mom);
+  await q('select public.fam_member_set($1, $2, $3, false)', [ids.mom, momRow.name, momRow.role]);
+  await as('sis');
+  assert.deepEqual((await one('select public.fam_loc_list()')).people, []);
+
+  // เก่าเกิน 24 ชม. ลบเอง
+  await as('owner');
+  await q("update public.locations set at = now() - interval '25 hours'");
+  await q('select private.housekeeping()');
+  assert.equal(await one('select count(*)::int from public.locations'), 0);
+});

@@ -37,4 +37,12 @@ for size, src, name in [(512, full, 'icon-512.png'), (192, full, 'icon-192.png')
                         (180, full, 'icon-180.png'), (32, round_, 'icon-32.png'),
                         (512, round_, 'icon-512-any.png')]:
     src.resize((size, size), Image.LANCZOS).save(OUT / name, optimize=True)
+# ไอคอนเล็กบนแถบแจ้งเตือน Android (ขาวล้วนบนพื้นใส ระบบลงสีเอง): สมุด + ติ๊ก
+b = Image.new('RGBA', (N, N), (0, 0, 0, 0))
+d = ImageDraw.Draw(b)
+W = (255, 255, 255, 255)
+d.rounded_rectangle([250, 170, 774, 854], radius=70, fill=W)
+d.rectangle([250, 170, 330, 854], fill=(0, 0, 0, 0))
+d.line([400, 520, 490, 610, 650, 420], fill=(0, 0, 0, 0), width=70, joint='curve')
+b.resize((96, 96), Image.LANCZOS).save(OUT / 'badge-96.png', optimize=True)
 print('ok', sorted(p.name for p in OUT.iterdir()))
