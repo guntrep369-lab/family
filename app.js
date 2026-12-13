@@ -141,7 +141,9 @@
       if (d.closed) return;
       var v = side(d);
       (d.entries || []).forEach(function (e) { if (e.created_by !== mine && !e.ok_at) out.push({ t: 'ok', d: d, e: e, v: v }); });
-      if (v.iBorrow) { var p = plan(d, calc(d)); if (p && p.need > 0) out.push({ t: 'due', d: d, v: v, p: p }); }
+      var c = calc(d), po = payoff(d, c, v);
+      if (po && po.ok) out.push({ t: 'paid', d: d, v: v });
+      if (v.iBorrow) { var p = plan(d, c); if (p && p.need > 0) out.push({ t: 'due', d: d, v: v, p: p }); }
     });
     return out;
   }
@@ -212,6 +214,17 @@
       var st = app.querySelector('[data-stamp="' + S.stamped + '"]');
       if (st) st.classList.add('new');
       S.stamped = null;
+    }
+    var ps = app.querySelector('[data-paid]');
+    if (ps) {
+      var pk = 'fam:paid:' + ps.dataset.paid;
+      try {
+        if (!localStorage.getItem(pk)) {
+          localStorage.setItem(pk, '1');
+          ps.classList.add('new');
+          var pa = app.querySelector('.paid-art'); if (pa) pa.classList.add('new');
+        }
+      } catch (e) { /* โหมดส่วนตัว: ไม่ฉลองซ้ำก็ไม่เป็นไร */ }
     }
   }
 
@@ -469,6 +482,10 @@
             ' <b class="num">' + money(x.e.amount) + '</b> บาท<br><span class="muted small">' + esc(x.v.head) + ' · ' + dShort(x.e.on_date) + '</span></div>' +
             '<button class="btn small primary" data-act="ok" data-id="' + x.e.id + '">ยืนยัน</button></li>';
         }
+        if (x.t === 'paid') {
+          return '<li><div class="what"><b>' + esc(x.v.head) + '</b> คืนครบแล้ว<br><span class="muted small">ดูใบปิดหนี้ แล้วกดปิดหนี้ก้อนนี้ได้</span></div>' +
+            '<a class="btn small" href="#debt/' + x.d.id + '">ดู</a></li>';
+        }
         return '<li><div class="what">' + esc(x.v.head) + ' เดือนนี้ยังขาด <b class="num">' + money(x.p.need) + '</b> บาท<br>' +
           '<span class="small ' + (x.p.late ? 'late' : 'muted') + '">' + dueText(x.p) + '</span></div>' +
           (payOf(x.d.lender) ? '<button class="btn small primary" data-act="pay-qr" data-id="' + x.d.id + '">' + icon('qr') + 'สแกนจ่าย</button>'
@@ -528,12 +545,17 @@
       '<div class="page-head"><div><h1>' + esc(v.head) + '</h1>' + (d.title ? '<p class="muted">' + esc(d.title) + '</p>' : '') + '</div>' +
       '<button class="btn quiet" data-act="debt-edit" data-id="' + d.id + '" aria-label="แก้ไขหนี้ก้อนนี้">' + icon('pen') + 'แก้ไข</button></div>';
 
-    h += '<section class="page hero' + (done ? ' done' : '') + '">' +
-      (done ? '<div style="display:flex;align-items:center;gap:16px"><div><p class="hero-label">คืนครบแล้ว</p><p class="hero-amt num"><small>฿</small>0</p></div>' +
-        '<span class="stamp big"><b>หมดหนี้</b><i>' + dShort(c.rows[c.rows.length - 1].on_date) + '</i></span></div>'
+    var po = payoff(d, c, v), paid = po && po.ok, closedNote = '<p class="note-box">ปิดหนี้ก้อนนี้แล้ว ยังดูได้ แต่จะไม่ขึ้นในหน้าบ้าน</p>';
+    h += '<section class="page hero' + (done ? ' done' : '') + (paid ? ' paid' : '') + '">' +
+      (paid ? paidHero(d, v, c, po)
+        : done ? '<p class="hero-label">คืนครบแล้ว</p><p class="hero-amt num"><small>฿</small>0</p>'
         : '<p class="hero-label">' + esc(v.owes) + '</p><p class="hero-amt num"><small>฿</small>' + money(Math.max(0, c.bal)) + '</p>') +
       '<div class="hero-stats"><span>ยืมทั้งหมด<b class="num">' + money(c.lent) + '</b></span><span>คืนแล้ว<b class="num">' + money(c.back) + '</b></span></div>' +
-      (d.closed ? '<p class="note-box">ปิดหนี้ก้อนนี้แล้ว ยังดูได้ แต่จะไม่ขึ้นในหน้าบ้าน</p>' :
+      (po && !po.ok ? '<p class="note-box">รอ' + esc(v.other.name) + 'ยืนยันอีก ' + po.wait + ' รายการ ยืนยันครบแล้วจะได้ใบปิดหนี้</p>' : '') +
+      (paid ? '<div class="btn-row"><button class="btn primary" data-act="paid-img" data-id="' + d.id + '">' + icon('slip') + 'ใบปิดหนี้</button>' +
+          (d.closed ? '' : '<button class="btn" data-act="debt-close" data-id="' + d.id + '">' + icon('check') + 'ปิดหนี้</button>') + '</div>' +
+          (d.closed ? closedNote : '<button class="btn quiet small paid-more" data-act="entry-new" data-kind="borrow" data-debt="' + d.id + '">' + icon('plus') + 'ยืมเพิ่มในก้อนนี้</button>')
+        : d.closed ? closedNote :
         '<div class="btn-row"><button class="btn primary" data-act="entry-new" data-kind="repay" data-debt="' + d.id + '">' + icon('plus') + 'คืนเงิน</button>' +
         '<button class="btn amber" data-act="entry-new" data-kind="borrow" data-debt="' + d.id + '">' + icon('plus') + 'ยืมเพิ่ม</button></div>' +
         payHero(d, v, c)) +
@@ -557,6 +579,7 @@
     } else if (!p && c.bal > 0 && v.iBorrow && !d.closed) {
       h += '<button class="btn wide" style="margin-bottom:16px" data-act="debt-edit" data-id="' + d.id + '">ตั้งแผนผ่อนคืนรายเดือน</button>';
     }
+    if (c.bal > 0 && !d.closed) h += '<button class="btn wide month-btn" data-act="month-img" data-id="' + d.id + '">' + icon('share') + 'รูปสรุปเดือนนี้ ส่ง LINE</button>';
 
     // สมุด — ใหม่สุดอยู่บน แบ่งตามเดือน
     var rows = c.rows.slice().reverse(), last = '';
@@ -1209,20 +1232,20 @@
   }
 
   // iPhone: แชร์ → "บันทึกรูปภาพ" · เครื่องอื่น: ดาวน์โหลด (ไปอยู่ในอัลบั้ม Download)
+  function downloadFile(file) {
+    var a = document.createElement('a'), u = URL.createObjectURL(file);
+    a.href = u; a.download = file.name; document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(u); a.remove(); }, 4000);
+    return 'download';
+  }
   function saveImage(file) {
     var ios = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     if (ios && navigator.canShare && navigator.canShare({ files: [file] })) {
       return navigator.share({ files: [file] }).then(function () { return 'share'; }, function (e) {
-        return e && e.name === 'AbortError' ? 'cancel' : download();
+        return e && e.name === 'AbortError' ? 'cancel' : downloadFile(file);
       });
     }
-    return Promise.resolve(download());
-    function download() {
-      var a = document.createElement('a'), u = URL.createObjectURL(file);
-      a.href = u; a.download = file.name; document.body.appendChild(a); a.click();
-      setTimeout(function () { URL.revokeObjectURL(u); a.remove(); }, 4000);
-      return 'download';
-    }
+    return Promise.resolve(downloadFile(file));
   }
 
   function qrSheet(debtId) {
@@ -1353,6 +1376,288 @@
     if (payMe() || !v.other.linked) return '';
     return '<div class="note-box qr-ask"><span>ใส่พร้อมเพย์ของคุณ ' + esc(v.other.name) + 'จะสแกนคืนได้ทันที</span>' +
       '<button class="btn small" data-act="pay-set">' + icon('qr') + 'ใส่พร้อมเพย์</button></div>';
+  }
+
+  /* ── ปิดหนี้ + รูปสรุป (C3) ─────────────────────────────────────────────────
+   * คืนครบ (ยอด ≤ 0) + อีกฝ่ายยืนยันครบทุกรายการ → หน้าฉลอง + ใบปิดหนี้
+   * อีกฝ่ายยังไม่มีบัญชี = ยืนยันไม่ได้อยู่แล้ว → ฉลองได้ แต่ใบปิดหนี้บอกว่ายังไม่ได้ยืนยันในแอป
+   * รูปทุกใบวาดด้วย canvas เอง ตัวหนังสือไทยไม่ได้มาจาก AI */
+  function ymIndex(ym) { return +ym.slice(0, 4) * 12 + (+ym.slice(5, 7)) - 1; }
+  function payoff(d, c, v) {
+    if (!(c.lent > 0) || c.bal > 0) return null;
+    var open = (d.entries || []).filter(function (e) { return !e.ok_at; }).length;
+    var repays = c.rows.filter(function (e) { return e.kind === 'repay'; });
+    var start = c.rows[0].on_date, end = repays.length ? repays[repays.length - 1].on_date : c.rows[c.rows.length - 1].on_date;
+    return {
+      ok: open === 0 || !v.other.linked, wait: v.other.linked ? open : 0, unconfirmed: open,
+      start: start, end: end, times: repays.length,
+      months: ymIndex(end.slice(0, 7)) - ymIndex(start.slice(0, 7)) + 1,
+      over: round2(Math.max(0, -c.bal)),
+    };
+  }
+  function paidHero(d, v, c, po) {
+    return '<div class="paid-top"><img class="paid-art" src="art/paid-off.webp" alt="" width="132" height="132" decoding="async">' +
+      '<span class="stamp big" data-paid="' + d.id + '"><b>ชำระครบ</b><i>' + dShort(po.end) + '</i></span></div>' +
+      '<p class="paid-title">หมดหนี้แล้ว</p>' +
+      '<p class="paid-sum">' + dShort(po.start) + ' ถึง ' + dShort(po.end) + ' · คืน ' + po.times + ' ครั้ง ใน ' + po.months + ' เดือน' +
+      (po.over ? '<br>คืนเกินไป ' + money(po.over) + ' บาท' : '') + '</p>';
+  }
+
+  function closeDebt(id, btn) {
+    var d = S.debts.find(function (x) { return x.id === id; });
+    if (!d) return;
+    return busy(btn, async function () {
+      await S.api.saveDebt({ id: d.id, title: d.title || '', plan_amount: d.plan_amount ? String(Number(d.plan_amount)) : '',
+        plan_day: d.plan_day ? String(d.plan_day) : '', note: d.note || '', closed: true });
+      await load(); render(); toast('ปิดหนี้ก้อนนี้แล้ว ดูย้อนหลังได้ในสมุดหนี้');
+    }).catch(function (x) { toast(G.FamData.thaiError(x), true); });
+  }
+
+  // ── วาดรูปด้วย canvas ──
+  var PAPER = '#FBF8EF', JADE = '#0B5E4F', INK = '#1C2B28', INK2 = '#566865', RULE = '#D7E2DC', RED = '#C2352B', AMBER = '#9A5B0C';
+  var SANS = '"IBM Plex Sans Thai Looped", sans-serif', SERIF = 'Pridi, serif';
+  async function canvasFonts() {
+    try {
+      await Promise.all([document.fonts.load('600 60px Pridi'), document.fonts.load('500 30px "IBM Plex Sans Thai Looped"'),
+        document.fonts.load('600 30px "IBM Plex Sans Thai Looped"')]);
+    } catch (e) { /* ใช้ฟอนต์เครื่องแทน */ }
+  }
+  function loadImg(src) {
+    return new Promise(function (ok) { var i = new Image(); i.onload = function () { ok(i); }; i.onerror = function () { ok(null); }; i.src = src; });
+  }
+  // ตัวหนังสือยาวเกินที่ → ย่อฟอนต์ลงจนพอดี
+  function fitText(g, text, x, y, maxW, weight, size, family, align) {
+    var s = size;
+    do { g.font = weight + ' ' + s + 'px ' + family; s -= 2; } while (g.measureText(text).width > maxW && s > 14);
+    g.textAlign = align || 'left';
+    g.fillText(text, x, y);
+  }
+  // กระดาษครีม + กรอบเขียวสองเส้น แบบปกสมุดบัญชี
+  function paper(W, H) {
+    var cv = document.createElement('canvas'), g = cv.getContext('2d');
+    cv.width = W; cv.height = H;
+    g.fillStyle = PAPER; g.fillRect(0, 0, W, H);
+    g.strokeStyle = JADE; g.lineWidth = 6; g.strokeRect(36, 36, W - 72, H - 72);
+    g.globalAlpha = .5; g.lineWidth = 1.5; g.strokeRect(52, 52, W - 104, H - 104); g.globalAlpha = 1;
+    g.textBaseline = 'alphabetic';
+    return { cv: cv, g: g };
+  }
+  // ตรายางกลมแดง มีเม็ดหมึกขาด ๆ เหมือนประทับจริง (สุ่มแบบคงที่ ทำซ้ำได้รูปเดิม)
+  function drawStamp(g, x, y, r, top, bottom, rot) {
+    g.save(); g.translate(x, y); g.rotate(rot);
+    g.strokeStyle = RED; g.fillStyle = RED; g.globalAlpha = .9;
+    g.lineWidth = r * .07; g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.stroke();
+    g.lineWidth = r * .025; g.beginPath(); g.arc(0, 0, r * .84, 0, Math.PI * 2); g.stroke();
+    fitText(g, top, 0, r * .1, r * 1.5, '600', Math.round(r * .38), SERIF, 'center');
+    fitText(g, bottom, 0, r * .44, r * 1.3, '500', Math.round(r * .2), SANS, 'center');
+    g.globalAlpha = .55; g.fillStyle = PAPER;
+    var s = 11;
+    function rnd() { s = (s * 16807) % 2147483647; return s / 2147483647; }
+    for (var i = 0; i < 320; i++) {
+      var a = rnd() * Math.PI * 2, rr = Math.sqrt(rnd()) * r * 1.06;
+      g.fillRect(Math.cos(a) * rr, Math.sin(a) * rr, 1 + rnd() * 3, 1 + rnd() * 3);
+    }
+    g.restore();
+  }
+  function toBlob(cv) {
+    return new Promise(function (ok, no) { cv.toBlob(function (b) { b ? ok(b) : no(new Error('สร้างรูปไม่ได้')); }, 'image/png'); });
+  }
+
+  // ใบปิดหนี้: ชื่อ 2 คน ยอดรวม วันเริ่ม–วันจบ จำนวนครั้ง + ตรายาง "ชำระครบ"
+  async function receiptImage(d) {
+    await canvasFonts();
+    var c = calc(d), v = side(d), po = payoff(d, c, v), art = await loadImg('art/paid-off.webp');
+    var W = 1080, H = 1350, k = paper(W, H), g = k.g;
+    g.textAlign = 'center';
+    g.fillStyle = INK2; g.font = '500 30px ' + SANS; g.fillText('บ้านเรา', W / 2, 128);
+    g.fillStyle = JADE; g.font = '600 80px ' + SERIF; g.fillText('ใบปิดหนี้', W / 2, 220);
+    if (art) g.drawImage(art, W / 2 - 125, 250, 250, 250);
+    drawStamp(g, W - 236, 380, 108, 'ชำระครบ', dLong(po.end), -0.2);
+    var rows = [['ผู้ยืม', member(d.borrower).name], ['ผู้ให้ยืม', member(d.lender).name]];
+    if (d.title) rows.push(['เรื่อง', d.title]);
+    rows.push(['ยืมรวม', '฿' + money(c.lent)], ['คืนรวม', '฿' + money(c.back)],
+      ['เริ่มยืม', dLong(po.start)], ['คืนครบ', dLong(po.end)], ['คืนทั้งหมด', po.times + ' ครั้ง ใน ' + po.months + ' เดือน']);
+    var y = 572, L = 124, R = W - 124;
+    rows.forEach(function (r) {
+      g.fillStyle = INK2; g.font = '500 32px ' + SANS; g.textAlign = 'left'; g.fillText(r[0], L, y);
+      g.fillStyle = INK; fitText(g, r[1], R, y, R - L - 230, '600', 38, /^฿/.test(r[1]) ? SERIF : SANS, 'right');
+      g.strokeStyle = RULE; g.lineWidth = 2; g.beginPath(); g.moveTo(L, y + 24); g.lineTo(R, y + 24); g.stroke();
+      y += 76;
+    });
+    g.fillStyle = INK2;
+    fitText(g, po.unconfirmed ? v.other.name + 'ยังไม่มีบัญชีในแอป รายการยังไม่ได้ยืนยัน' : 'ยืนยันครบทุกรายการในแอปบ้านเรา',
+      W / 2, Math.max(y + 34, 1214), W - 240, '500', 28, SANS, 'center');
+    g.font = '500 26px ' + SANS; g.fillText('ทำเมื่อ ' + dLong(today()), W / 2, Math.max(y + 78, 1258));
+    return toBlob(k.cv);
+  }
+
+  // ยอดของเดือนหนึ่ง: คืนในเดือน ยืมเพิ่มในเดือน และยอด ณ สิ้นเดือน
+  function monthStats(c, ym) {
+    var lent = 0, back = 0, bal = 0, borrowed = 0;
+    c.rows.forEach(function (e) {
+      var m = e.on_date.slice(0, 7), a = Number(e.amount);
+      if (m > ym) return;
+      if (e.kind === 'borrow') { lent += a; if (m === ym) borrowed += a; } else back += a;
+      bal = e.bal;
+    });
+    return { paid: c.byMonth[ym] || 0, borrowed: round2(borrowed), lent: round2(lent), back: round2(back), bal: bal };
+  }
+  function drawCheck(g, x, y, s) {
+    g.beginPath(); g.moveTo(x - s * .5, y); g.lineTo(x - s * .12, y + s * .38); g.lineTo(x + s * .55, y - s * .4); g.stroke();
+  }
+
+  // รูปสรุปเดือน: เดือนนี้คืนเท่าไร ตามแผนไหม เหลือเท่าไร จบเดือนไหน
+  async function monthImage(d, ym) {
+    await canvasFonts();
+    var c = calc(d), p = plan(d, c), s = monthStats(c, ym), now = ym === today().slice(0, 7);
+    var amount = Number(d.plan_amount) || 0, art = await loadImg('art/mod-debt.webp');
+    var W = 1080, H = 1350, k = paper(W, H), g = k.g;
+    if (art) g.drawImage(art, 96, 78, 132, 132);
+    g.textAlign = 'center';
+    g.fillStyle = INK2; g.font = '500 30px ' + SANS; g.fillText('บ้านเรา · สรุปเดือน', W / 2, 128);
+    g.fillStyle = JADE; g.font = '600 72px ' + SERIF; g.fillText(monthName(ym), W / 2, 212);
+    g.fillStyle = INK;
+    fitText(g, member(d.borrower).name + ' ยืม ' + member(d.lender).name + (d.title ? ' · ' + d.title : ''), W / 2, 272, W - 260, '500', 34, SANS, 'center');
+
+    g.fillStyle = INK2; g.font = '500 34px ' + SANS; g.textAlign = 'center';
+    g.fillText(now ? 'เดือนนี้คืนแล้ว' : 'เดือนนี้คืนไป', W / 2, 382);
+    g.fillStyle = JADE; g.font = '600 120px ' + SERIF; g.fillText('฿' + money(s.paid), W / 2, 510);
+    var y = 574;
+    if (amount > 0) {
+      var short = now && p ? p.need : s.bal > 0 ? round2(Math.max(0, amount - s.paid)) : 0;
+      g.fillStyle = short > 0 ? AMBER : JADE;
+      fitText(g, 'แผนเดือนละ ฿' + money(amount) + ' · ' + (short > 0 ? 'ยังขาด ฿' + money(short) + (now && p ? ' ภายในวันที่ ' + p.due : '') : 'ครบแล้ว'),
+        W / 2, y, W - 220, '600', 34, SANS, 'center');
+    }
+    if (s.borrowed > 0) {
+      g.fillStyle = INK2; g.font = '500 30px ' + SANS; g.textAlign = 'center';
+      g.fillText('เดือนนี้ยืมเพิ่ม ฿' + money(s.borrowed), W / 2, y + (amount > 0 ? 48 : 0));
+    }
+
+    // ยังค้าง | คืนแล้วทั้งหมด
+    g.strokeStyle = RULE; g.lineWidth = 2; g.beginPath(); g.moveTo(124, 660); g.lineTo(W - 124, 660); g.stroke();
+    [[W * .3, now ? 'ยังค้างอยู่' : 'ค้าง ณ สิ้นเดือน', Math.max(0, s.bal)], [W * .7, 'คืนแล้วทั้งหมด', s.back]].forEach(function (x) {
+      g.fillStyle = INK2; g.font = '500 30px ' + SANS; g.textAlign = 'center'; g.fillText(x[1], x[0], 722);
+      g.fillStyle = INK; fitText(g, '฿' + money(x[2]), x[0], 798, W * .36, '600', 60, SERIF, 'center');
+    });
+    var pct = s.lent > 0 ? Math.min(1, s.back / s.lent) : 0, bx = 124, bw = W - 248;
+    g.fillStyle = '#DDEEE8'; g.beginPath(); g.roundRect ? g.roundRect(bx, 846, bw, 26, 13) : g.rect(bx, 846, bw, 26); g.fill();
+    if (pct > 0) { g.fillStyle = '#0E7A66'; g.beginPath(); g.roundRect ? g.roundRect(bx, 846, Math.max(26, bw * pct), 26, 13) : g.rect(bx, 846, bw * pct, 26); g.fill(); }
+    g.fillStyle = INK2; g.font = '500 28px ' + SANS; g.textAlign = 'center';
+    g.fillText('คืนแล้ว ' + Math.floor(pct * 100) + '% ของยอดยืม ฿' + money(s.lent), W / 2, 920);
+
+    // 6 เดือนล่าสุด (เฉพาะหนี้ที่มีแผน)
+    var yEnd = 960;
+    if (amount > 0) {
+      var ms = [];
+      for (var i = 5; i >= 0; i--) {
+        var m = addMonths(ym, -i), paidM = c.byMonth[m] || 0;
+        if (m < c.first || (m === c.first && !paidM)) continue;
+        ms.push({ ym: m, paid: paidM });
+      }
+      var bw2 = 116, gap = 20, x0 = (W - (ms.length * bw2 + (ms.length - 1) * gap)) / 2;
+      ms.forEach(function (m, i) {
+        var x = x0 + i * (bw2 + gap), full = m.paid >= amount, part = !full && m.paid > 0;
+        g.beginPath(); g.roundRect ? g.roundRect(x, 990, bw2, 92, 18) : g.rect(x, 990, bw2, 92);
+        g.fillStyle = full ? '#0E7A66' : part ? '#FBEFD9' : '#FFFFFF'; g.fill();
+        g.lineWidth = m.ym === ym ? 4 : 2; g.strokeStyle = full ? '#0E7A66' : part ? '#E8C79A' : RULE; g.stroke();
+        if (full) { g.strokeStyle = '#fff'; g.lineWidth = 7; g.lineCap = 'round'; g.lineJoin = 'round'; drawCheck(g, x + bw2 / 2, 1036, 40); }
+        else if (part) { g.fillStyle = AMBER; g.font = '600 30px ' + SANS; g.textAlign = 'center'; g.fillText(Math.round(m.paid / amount * 100) + '%', x + bw2 / 2, 1047); }
+        g.fillStyle = INK2; g.font = '500 26px ' + SANS; g.textAlign = 'center'; g.fillText(monthName(m.ym, 'short'), x + bw2 / 2, 1124);
+      });
+      yEnd = ms.length ? 1180 : 980;
+    }
+    if (now && p && p.end) {
+      g.fillStyle = INK; fitText(g, 'คืนตามแผน หมดหนี้ประมาณ ' + monthName(p.end) + ' (อีก ' + p.left + ' งวด)', W / 2, Math.max(yEnd + 20, 1200), W - 240, '600', 32, SANS, 'center');
+    }
+    g.fillStyle = INK2; g.font = '500 26px ' + SANS; g.textAlign = 'center';
+    g.fillText('ทำเมื่อ ' + dLong(today()), W / 2, 1262);
+    return toBlob(k.cv);
+  }
+
+  function canShareFiles() {
+    try { return !!(navigator.canShare && navigator.canShare({ files: [new File([''], 'x.png', { type: 'image/png' })] })); } catch (e) { return false; }
+  }
+  // แชร์รูป (เลือก LINE ได้จากหน้าแชร์ของมือถือ) · เครื่องที่แชร์ไฟล์ไม่ได้ = ดาวน์โหลดแทน
+  function shareImage(file) {
+    if (canShareFiles()) return navigator.share({ files: [file] }).then(function () { return 'share'; }, function (e) {
+      if (e && e.name === 'AbortError') return 'cancel';
+      throw e;
+    });
+    return Promise.resolve(downloadFile(file));
+  }
+
+  // แผ่นดูรูปก่อนส่ง: รูปจริงที่จะบันทึก + ปุ่มส่ง LINE / บันทึกรูป
+  function imgSheet(title, o) {
+    var share = canShareFiles();
+    var b = (o.head || '') + '<div class="img-prev" id="img-prev" aria-live="polite"><p class="muted">กำลังทำรูป…</p></div>' +
+      '<p class="err" role="alert" id="img-err"></p>' +
+      '<div class="btn-row">' + (share ? '<button class="btn primary" type="button" data-x="share">' + icon('share') + 'ส่ง LINE / แชร์</button>' : '') +
+      '<button class="btn' + (share ? '' : ' primary') + '" type="button" data-x="save">' + icon('check') + 'บันทึกรูป</button></div>' +
+      (o.foot || '');
+    openSheet(title, b, function (el) {
+      var prev = $('#img-prev', el), err = $('#img-err', el), file = null, url = null, seq = 0;
+      function build(arg) {
+        var my = ++seq;
+        file = null; err.textContent = '';
+        prev.innerHTML = '<p class="muted">กำลังทำรูป…</p>';
+        o.make(arg).then(function (blob) {
+          if (my !== seq) return;
+          file = new File([blob], o.name(arg), { type: 'image/png' });
+          if (url) URL.revokeObjectURL(url);
+          url = URL.createObjectURL(blob);
+          prev.innerHTML = '<img src="' + url + '" alt="' + esc(o.alt(arg)) + '">';
+        }).catch(function (x) { if (my === seq) { prev.innerHTML = ''; err.textContent = x.message || 'สร้างรูปไม่ได้'; } });
+      }
+      function go(fn, done) {
+        if (!file) return toast('กำลังทำรูป รอสักครู่');
+        fn(file).then(function (r) { if (r === 'download') toast('บันทึกรูปแล้ว'); else if (r === 'share' && done) toast(done); })
+          .catch(function (x) { toast(x.message || 'ส่งรูปไม่ได้', true); });
+      }
+      var sb = el.querySelector('[data-x=share]');
+      if (sb) sb.addEventListener('click', function () { go(shareImage); });
+      el.querySelector('[data-x=save]').addEventListener('click', function () { go(saveImage); });
+      if (o.mount) o.mount(el, build);
+      build(o.arg);
+    });
+  }
+
+  function receiptSheet(id) {
+    var d = S.debts.find(function (x) { return x.id === id; });
+    if (!d) return;
+    var v = side(d), c = calc(d), po = payoff(d, c, v);
+    if (!po || !po.ok) return toast('ยังไม่ครบ ยังทำใบปิดหนี้ไม่ได้', true);
+    imgSheet('ใบปิดหนี้', {
+      make: function () { return receiptImage(d); },
+      name: function () { return 'baanrao-paid-' + po.end + '.png'; },
+      alt: function () { return 'ใบปิดหนี้ ' + v.head + ' คืนครบ ' + money(c.back) + ' บาท'; },
+      foot: '<p class="hint">เก็บไว้เป็นหลักฐาน หรือส่งในกลุ่ม LINE บ้านก็ได้</p>',
+    });
+  }
+
+  function monthSheet(id) {
+    var d = S.debts.find(function (x) { return x.id === id; });
+    if (!d) return;
+    var v = side(d), c = calc(d), cur = today().slice(0, 7), prev = addMonths(cur, -1);
+    var opts = [[cur, 'เดือนนี้']];
+    if (c.first <= prev) opts.push([prev, 'เดือนที่แล้ว']);
+    imgSheet('รูปสรุปเดือน', {
+      arg: cur,
+      head: opts.length > 1 ? '<div class="quick pick" role="group" aria-label="เลือกเดือน">' + opts.map(function (o, i) {
+        return '<button type="button" data-ym="' + o[0] + '" aria-pressed="' + (i ? 'false' : 'true') + '">' + o[1] + ' (' + monthName(o[0], 'short') + ')</button>';
+      }).join('') + '</div>' : '',
+      make: function (ym) { return monthImage(d, ym); },
+      name: function (ym) { return 'baanrao-' + ym + '.png'; },
+      alt: function (ym) { return 'สรุปเดือน' + monthName(ym) + ' ' + v.head; },
+      mount: function (el, build) {
+        var pk = el.querySelector('.pick');
+        if (pk) pk.addEventListener('click', function (e) {
+          var q = e.target.closest('[data-ym]'); if (!q) return;
+          pk.querySelectorAll('[data-ym]').forEach(function (x) { x.setAttribute('aria-pressed', String(x === q)); });
+          build(q.dataset.ym);
+        });
+      },
+    });
   }
 
   /* ── แผ่นเลื่อนขึ้น ────────────────────────────────────────────────────────── */
@@ -1736,6 +2041,9 @@
       case 'place-delete':
         if (!confirm('ลบที่นี้?')) return;
         return busy(btn, async function () { await S.api.placeDelete(id); closeSheet(); await locLoad(); render(); toast('ลบแล้ว'); });
+      case 'paid-img': return receiptSheet(id);
+      case 'month-img': return monthSheet(id);
+      case 'debt-close': return closeDebt(id, btn);
       case 'pay-set': return paySheet();
       case 'pay-qr': return qrSheet(id);
       case 'push-on': return busy(btn, async function () { await pushOn(); await load(); render(); toast('เปิดแจ้งเตือนในเครื่องนี้แล้ว'); });
