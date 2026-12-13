@@ -60,6 +60,7 @@
     locate: '<circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/>',
     refresh: '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4v4.5H15"/>',
     ext: '<path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+    qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2.5v2.5H14zM17.5 17.5H20V20h-2.5zM14 19v1M20 14v1.5"/>',
     ask: '<path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9.2 9.2 0 0 0 0 13M18.5 5.5a9.2 9.2 0 0 1 0 13"/><circle cx="12" cy="12" r="1.8"/>',
   };
   function icon(n, cls) {
@@ -156,11 +157,13 @@
       on ? Promise.all([S.api.locMe(), S.api.locList()]).catch(function () { return null; }) : null,
       on ? S.api.pushStatus().catch(function () { return null; }) : null,
       on ? pushDevice().catch(function () { return null; }) : null,
+      on ? S.api.payList().catch(function () { return null; }) : null,
     ]);
     S.debts = r[0];
     S.loc = r[1] ? { me: r[1][0], list: r[1][1] } : null;
     S.push = r[2];
     S.pushDev = !!r[3];
+    S.pay = r[4];
     if (r[3] && r[3].endpoint && !S.pushSynced) { S.pushSynced = true; quiet(pushRemember(r[3])); }
   }
   async function reload() {
@@ -222,7 +225,7 @@
     await pushForget();
     try { await S.api.signOut(); } finally { S.leaving = false; }
     S.lock.wipe(); localStorage.removeItem(whoKey()); localStorage.removeItem(geoKey());
-    S.sess = null; S.info = null; S.debts = []; S.loc = null; S.geo = {}; S.push = null; S.pushDev = false; S.pushSynced = false;
+    S.sess = null; S.info = null; S.debts = []; S.loc = null; S.geo = {}; S.push = null; S.pushDev = false; S.pushSynced = false; S.pay = null;
     geoSync(); pollSync();
     if (S.map) { S.map.remove(); S.map = null; S.mapEl = null; }
     if (location.hash) history.replaceState(null, '', location.pathname + location.search);
@@ -467,7 +470,8 @@
         }
         return '<li><div class="what">' + esc(x.v.head) + ' เดือนนี้ยังขาด <b class="num">' + money(x.p.need) + '</b> บาท<br>' +
           '<span class="small ' + (x.p.late ? 'late' : 'muted') + '">' + dueText(x.p) + '</span></div>' +
-          '<a class="btn small" href="#debt/' + x.d.id + '">ดู</a></li>';
+          (payOf(x.d.lender) ? '<button class="btn small primary" data-act="pay-qr" data-id="' + x.d.id + '">' + icon('qr') + 'สแกนจ่าย</button>'
+            : '<a class="btn small" href="#debt/' + x.d.id + '">ดู</a>') + '</li>';
       }).join('') + '</ul></section>';
     }
     h += '<section class="page"><div class="page-head"><h2>ในบ้าน</h2></div>' +
@@ -527,7 +531,8 @@
       '<div class="hero-stats"><span>ยืมทั้งหมด<b class="num">' + money(c.lent) + '</b></span><span>คืนแล้ว<b class="num">' + money(c.back) + '</b></span></div>' +
       (d.closed ? '<p class="note-box">ปิดหนี้ก้อนนี้แล้ว ยังดูได้ แต่จะไม่ขึ้นในหน้าบ้าน</p>' :
         '<div class="btn-row"><button class="btn primary" data-act="entry-new" data-kind="repay" data-debt="' + d.id + '">' + icon('plus') + 'คืนเงิน</button>' +
-        '<button class="btn amber" data-act="entry-new" data-kind="borrow" data-debt="' + d.id + '">' + icon('plus') + 'ยืมเพิ่ม</button></div>') +
+        '<button class="btn amber" data-act="entry-new" data-kind="borrow" data-debt="' + d.id + '">' + icon('plus') + 'ยืมเพิ่ม</button></div>' +
+        payHero(d, v, c)) +
       '</section>';
 
     if (!v.other.linked) {
@@ -585,6 +590,7 @@
       '<button class="btn small" data-act="my-name">เปลี่ยนชื่อ</button></li></ul>' +
       '<div class="pin-row">' + icon('lock') + '<span>เปิดแอปด้วยรหัส 6 หลัก</span><button class="btn small" data-act="pin-change">เปลี่ยนรหัส</button></div></section>';
     h += pushSection();
+    h += paySection();
 
     if (admin && i.requests.length) {
       h += '<section class="page"><div class="page-head"><h2>ขอเข้าบ้าน</h2></div><ul class="people">' + i.requests.map(function (r) {
@@ -1132,6 +1138,219 @@
     return h;
   }
 
+  /* ── พร้อมเพย์ ───────────────────────────────────────────────────────────────
+   * คนให้ยืมใส่เลขของตัวเองในหน้า "ฉัน" → คนที่ยังค้างเขากด "สแกนจ่าย" ได้ QR ตามยอดผ่อน
+   * QR สร้างในเครื่อง (pay.js + vendor/qrcode.js) · เลขเห็นแค่เจ้าของกับคนที่ยังค้างเจ้าของ
+   * จ่ายจากมือถือเครื่องเดียวกัน: บันทึกรูป QR → แอปธนาคารสแกนจากอัลบั้ม → กลับมาจดคืนเงิน + สลิป */
+  var PP = G.FamPay;
+  var NF2 = new Intl.NumberFormat('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  function payMe() { return (S.pay && S.pay.me) || null; }
+  function payOf(memberId) { return (S.pay && S.pay.lenders && S.pay.lenders[memberId]) || null; }
+  function paySuggest(d) { var c = calc(d), p = plan(d, c); return round2(p && p.need > 0 ? p.need : Math.max(0, c.bal)); }
+
+  function loadQR() {
+    if (G.qrcode) return Promise.resolve(G.qrcode);
+    if (loadQR.p) return loadQR.p;
+    loadQR.p = new Promise(function (ok, no) {
+      var t = document.createElement('script');
+      t.src = 'vendor/qrcode.js';
+      t.onload = function () { G.qrcode ? ok(G.qrcode) : no(new Error('สร้าง QR ไม่ได้')); };
+      t.onerror = function () { loadQR.p = null; t.remove(); no(new Error('โหลดตัวสร้าง QR ไม่ได้ ลองใหม่อีกครั้ง')); };
+      document.head.appendChild(t);
+    });
+    return loadQR.p;
+  }
+  function qrMatrix(text) { var q = G.qrcode(0, 'M'); q.addData(text); q.make(); return q; }
+  // วาด QR ลง canvas — ขอบขาว 4 ช่องตามมาตรฐาน · ช่องละเท่ากันทุกช่อง (สแกนง่าย)
+  function paintQR(g, q, x, y, k) {
+    var n = q.getModuleCount();
+    g.fillStyle = '#fff'; g.fillRect(x, y, k * (n + 8), k * (n + 8));
+    g.fillStyle = '#000';
+    for (var r = 0; r < n; r++) for (var c = 0; c < n; c++) if (q.isDark(r, c)) g.fillRect(x + (c + 4) * k, y + (r + 4) * k, k, k);
+  }
+  function drawQR(cv, text, px) {
+    var q = qrMatrix(text), all = q.getModuleCount() + 8, dpr = Math.min(3, G.devicePixelRatio || 1);
+    var k = Math.max(2, Math.floor(px * dpr / all));
+    cv.width = cv.height = k * all;
+    cv.style.width = cv.style.height = Math.round(k * all / dpr) + 'px';
+    paintQR(cv.getContext('2d'), q, 0, 0, k);
+  }
+
+  // รูปสำหรับบันทึกลงอัลบั้ม: ชื่อคนรับ + QR + ยอด (ตัวหนังสือวาดเองด้วย canvas)
+  async function qrImage(text, o) {
+    try { await Promise.all([document.fonts.load('600 48px Pridi'), document.fonts.load('500 26px "IBM Plex Sans Thai Looped"')]); } catch (e) { /* ใช้ฟอนต์เครื่องแทน */ }
+    var q = qrMatrix(text), all = q.getModuleCount() + 8, k = Math.floor(520 / all), side = k * all;
+    var W = 720, cy = 186, H = cy + 30 + side + 70 + 92 + 52 + 50, cv = document.createElement('canvas'), g = cv.getContext('2d');
+    var sans = '"IBM Plex Sans Thai Looped", sans-serif', serif = 'Pridi, serif';
+    cv.width = W; cv.height = H;
+    g.fillStyle = '#0B5E4F'; g.fillRect(0, 0, W, H);
+    g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+    g.fillStyle = 'rgba(255,255,255,.75)'; g.font = '500 26px ' + sans; g.fillText('บ้านเรา · คืนเงิน', W / 2, 74);
+    g.fillStyle = '#fff'; g.font = '600 48px ' + serif; g.fillText('จ่ายให้ ' + o.to, W / 2, 140);
+    var cx = 50, cw = W - 100, ch = H - cy - 50;
+    g.fillStyle = '#fff';
+    if (g.roundRect) { g.beginPath(); g.roundRect(cx, cy, cw, ch, 28); g.fill(); } else g.fillRect(cx, cy, cw, ch);
+    paintQR(g, q, (W - side) / 2, cy + 30, k);
+    var y = cy + 30 + side + 70;
+    g.fillStyle = '#1C2B28'; g.font = '600 56px ' + serif;
+    g.fillText(o.amount > 0 ? '฿' + NF2.format(o.amount) : 'ไม่ระบุยอด', W / 2, y);
+    g.fillStyle = '#566865'; g.font = '500 26px ' + sans;
+    g.fillText('พร้อมเพย์ ' + o.target, W / 2, y + 50);
+    g.fillText('สแกนด้วยแอปธนาคาร · สร้างเมื่อ ' + dLong(today()), W / 2, y + 92);
+    if (o.demo) {
+      g.save(); g.translate(W / 2, cy + 30 + side / 2); g.rotate(-0.32);
+      g.fillStyle = 'rgba(179,38,30,.85)'; g.font = '600 64px ' + serif; g.fillText('ตัวอย่าง ห้ามโอน', 0, 20); g.restore();
+    }
+    return new Promise(function (ok, no) { cv.toBlob(function (b) { b ? ok(b) : no(new Error('สร้างรูปไม่ได้')); }, 'image/png'); });
+  }
+
+  // iPhone: แชร์ → "บันทึกรูปภาพ" · เครื่องอื่น: ดาวน์โหลด (ไปอยู่ในอัลบั้ม Download)
+  function saveImage(file) {
+    var ios = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (ios && navigator.canShare && navigator.canShare({ files: [file] })) {
+      return navigator.share({ files: [file] }).then(function () { return 'share'; }, function (e) {
+        return e && e.name === 'AbortError' ? 'cancel' : download();
+      });
+    }
+    return Promise.resolve(download());
+    function download() {
+      var a = document.createElement('a'), u = URL.createObjectURL(file);
+      a.href = u; a.download = file.name; document.body.appendChild(a); a.click();
+      setTimeout(function () { URL.revokeObjectURL(u); a.remove(); }, 4000);
+      return 'download';
+    }
+  }
+
+  function qrSheet(debtId) {
+    var d = S.debts.find(function (x) { return x.id === debtId; });
+    if (!d) return;
+    var v = side(d), c = calc(d), p = plan(d, c), to = payOf(d.lender);
+    if (!to) return toast(v.other.name + 'ยังไม่ได้ใส่พร้อมเพย์', true);
+    var bal = round2(Math.max(0, c.bal)), sug = paySuggest(d), quick = [];
+    if (p && p.need > 0 && p.need < bal) quick.push(['ตามแผน ' + money(p.need), p.need]);
+    if (bal > 0) quick.push(['คืนหมด ' + money(bal), bal]);
+    quick.push(['ไม่ใส่ยอด', '']);
+    var b = '<div class="qr-card" id="qr-card">' +
+      '<p class="qr-to">จ่ายให้ <b>' + esc(v.other.name) + '</b><br><span class="muted small">พร้อมเพย์ ' + esc(PP.mask(to)) + '</span></p>' +
+      '<div class="qr-box"><canvas id="qr-cv" role="img" aria-label="QR พร้อมเพย์"></canvas>' +
+      (S.api.demo ? '<span class="qr-demo" aria-hidden="true">ตัวอย่าง<br>ห้ามโอน</span>' : '') + '</div>' +
+      '<p class="qr-amt num" id="qr-amt" aria-live="polite"></p></div>' +
+      (S.api.demo ? '<p class="note-box">โหมดทดลอง: เลขพร้อมเพย์เป็นเลขปลอม ห้ามโอนจริง</p>' : '') +
+      '<label class="field"><span>ยอดที่จะโอน (บาท)</span><input class="input money" id="qr-in" inputmode="decimal" autocomplete="off" placeholder="ไม่ใส่ก็ได้" value="' + (sug > 0 ? sug : '') + '"></label>' +
+      '<div class="quick" id="qr-quick">' + quick.map(function (x) { return '<button type="button" data-v="' + x[1] + '">' + x[0] + '</button>'; }).join('') + '</div>' +
+      '<p class="err" role="alert" id="qr-err"></p>' +
+      '<div class="btn-row"><button class="btn primary" type="button" data-x="save">' + icon('share') + 'บันทึกรูป QR</button>' +
+      '<button class="btn" type="button" data-x="paid">' + icon('check') + 'จดว่าโอนแล้ว</button></div>' +
+      '<details class="howto qr-how"><summary>จ่ายจากมือถือเครื่องนี้</summary><ol class="steps">' +
+      '<li>กด "บันทึกรูป QR" รูปจะไปอยู่ในอัลบั้ม</li>' +
+      '<li>เปิดแอปธนาคาร → สแกน → เลือกรูปจากอัลบั้ม</li>' +
+      '<li>ดูชื่อผู้รับในแอปธนาคารว่าเป็น' + esc(v.other.name) + ' แล้วโอน</li>' +
+      '<li>กลับมากด "จดว่าโอนแล้ว" แนบสลิป ' + esc(v.other.name) + 'จะได้กดยืนยัน</li></ol>' +
+      '<p class="muted small">จ่ายจากมือถืออีกเครื่อง สแกนจอนี้ได้เลย</p></details>';
+    openSheet('สแกนจ่ายพร้อมเพย์', b, function (el) {
+      var inp = $('#qr-in', el), cv = $('#qr-cv', el), amtEl = $('#qr-amt', el), err = $('#qr-err', el), card = $('#qr-card', el);
+      var ready = null, seq = 0, tm = null;
+      function amount() { var s = String(inp.value).replace(/[,\s฿]/g, ''); return s === '' ? 0 : Number(s); }
+      function bad(msg) { err.textContent = msg; card.classList.add('off'); amtEl.textContent = ''; ready = null; }
+      function paint() {
+        var a = amount(), my = ++seq;
+        ready = null; err.textContent = '';
+        if (!isFinite(a) || a < 0) return bad('ใส่ยอดเป็นตัวเลข');
+        a = round2(a);
+        if (bal > 0 && a > bal) return bad('เกินยอดที่ค้างอยู่ ' + money(bal) + ' บาท');
+        if (a > 9999999.99) return bad('ยอดสูงเกินไป');
+        var text = PP.payload(to.value, a);
+        loadQR().then(function () {
+          if (my !== seq) return;
+          drawQR(cv, text, 236);
+          card.classList.remove('off');
+          amtEl.innerHTML = a > 0 ? '<small>฿</small>' + NF2.format(a) : '<span class="small muted">ไม่ใส่ยอด — พิมพ์ยอดเองในแอปธนาคาร</span>';
+          cv.setAttribute('aria-label', 'QR พร้อมเพย์ จ่ายให้' + v.other.name + (a > 0 ? ' ' + money(a) + ' บาท' : ' ไม่ใส่ยอด'));
+          return qrImage(text, { to: v.other.name, target: PP.mask(to), amount: a, demo: S.api.demo }).then(function (blob) {
+            if (my === seq) ready = new File([blob], 'baanrao-qr-' + today() + (a > 0 ? '-' + a : '') + '.png', { type: 'image/png' });
+          });
+        }).catch(function (x) { if (my === seq) bad(x.message); });
+      }
+      inp.addEventListener('input', function () { clearTimeout(tm); tm = setTimeout(paint, 250); });
+      $('#qr-quick', el).addEventListener('click', function (ev) {
+        var q = ev.target.closest('[data-v]'); if (!q) return;
+        inp.value = q.dataset.v; paint();
+      });
+      el.querySelector('[data-x=save]').addEventListener('click', function () {
+        if (!ready) return toast(err.textContent ? 'แก้ยอดก่อน' : 'กำลังสร้างรูป ลองกดอีกครั้ง', !!err.textContent);
+        saveImage(ready).then(function (r) {
+          if (r === 'download') toast('บันทึกรูปแล้ว เปิดแอปธนาคาร → สแกน → เลือกรูป');
+          else if (r === 'share') toast('เปิดแอปธนาคาร → สแกน → เลือกรูปจากอัลบั้ม');
+        }).catch(function (x) { toast(x.message || 'บันทึกรูปไม่ได้', true); });
+      });
+      el.querySelector('[data-x=paid]').addEventListener('click', function () {
+        var a = amount();
+        closeSheet();
+        var ok = isFinite(a) && a > 0 && !(bal > 0 && round2(a) > bal);
+        entryForm(d.id, 'repay', null, { amount: ok ? round2(a) : '', note: 'โอนพร้อมเพย์' });
+      });
+      paint();
+    });
+  }
+
+  function paySheet() {
+    var cur = payMe();
+    var b = '<form id="pay-form" novalidate>' +
+      '<p class="muted" style="margin-top:8px">คนที่ยังค้างเงินคุณอยู่ กด "สแกนจ่าย" แล้วได้ QR ตามยอดผ่อน โอนเข้าพร้อมเพย์นี้ได้ทันที คนอื่นในบ้านไม่เห็นเลขนี้</p>' +
+      '<label class="field"><span>เบอร์มือถือ เลขบัตรประชาชน หรือ e-Wallet ที่ผูกพร้อมเพย์ไว้</span>' +
+      '<input class="input num" name="pp" inputmode="numeric" autocomplete="off" maxlength="24" placeholder="เช่น 081-234-5678" value="' + (cur ? esc(PP.pretty(cur)) : '') + '"></label>' +
+      '<p class="small ok-text" id="pp-kind" aria-live="polite"></p>' +
+      '<p class="hint">แนะนำเบอร์มือถือ จะได้ไม่ต้องให้เลขบัตรประชาชน</p>' +
+      '<p class="err" role="alert"></p>' +
+      '<div class="btn-row"><button class="btn primary" type="submit">บันทึก</button>' +
+      (cur ? '<button class="btn quiet danger" type="button" data-x="drop">ลบออก</button>' : '') + '</div></form>';
+    openSheet('พร้อมเพย์ของฉัน', b, function (el) {
+      var f = $('#pay-form', el), kind = $('#pp-kind', el), err = f.querySelector('.err');
+      function show() {
+        var r = PP.parse(f.pp.value);
+        kind.textContent = r.error ? '' : PP.kindName(r.kind) + ' ' + PP.pretty(r);
+        err.textContent = '';
+      }
+      f.pp.addEventListener('input', show); show();
+      f.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var r = PP.parse(f.pp.value);
+        if (r.error) { err.textContent = r.error; f.pp.focus(); return; }
+        busy(f.querySelector('[type=submit]'), async function () {
+          await S.api.paySet(r.value); closeSheet(); await load(); render(); toast('บันทึกพร้อมเพย์แล้ว');
+        }).catch(function (x) { err.textContent = G.FamData.thaiError(x); });
+      });
+      var drop = f.querySelector('[data-x=drop]');
+      if (drop) drop.addEventListener('click', function () {
+        busy(drop, async function () { await S.api.paySet(''); closeSheet(); await load(); render(); toast('ลบพร้อมเพย์แล้ว'); })
+          .catch(function (x) { err.textContent = G.FamData.thaiError(x); });
+      });
+    });
+  }
+
+  function paySection() {
+    var cur = payMe();
+    return '<section class="page"><div class="page-head"><h2>พร้อมเพย์ของฉัน</h2>' +
+      (cur ? '<button class="btn small" data-act="pay-set">แก้</button>' : '') + '</div>' +
+      (cur ? '<div class="pay-row">' + icon('qr') + '<span><b class="num">' + esc(PP.pretty(cur)) + '</b><br>' +
+        '<span class="muted small">' + PP.kindName(cur.kind) + ' · คนที่ยังค้างคุณสแกนคืนได้ คนอื่นไม่เห็น</span></span></div>'
+        : '<p class="muted">ใส่ไว้ คนที่ยืมเงินคุณกด "สแกนจ่าย" แล้วได้ QR ตามยอดผ่อน โอนคืนได้ทันที</p>' +
+          '<button class="btn wide" style="margin-top:12px" data-act="pay-set">' + icon('qr') + 'ใส่พร้อมเพย์</button>') +
+      '</section>';
+  }
+
+  // ในกรอบยอดค้างของหน้าหนี้: เราเป็นคนยืม + คนให้ยืมมีพร้อมเพย์ = ปุ่มสแกนจ่าย · เราให้ยืมแต่ยังไม่ใส่ = ชวนใส่
+  function payHero(d, v, c) {
+    if (c.bal <= 0) return '';
+    if (v.iBorrow) {
+      if (payOf(d.lender)) return '<button class="btn wide qr-go" data-act="pay-qr" data-id="' + d.id + '">' + icon('qr') + 'สแกนจ่ายพร้อมเพย์</button>';
+      return v.other.linked ? '<p class="small muted qr-tip">ถ้า' + esc(v.other.name) + 'ใส่พร้อมเพย์ในหน้า "ฉัน" จะกดสแกนจ่ายจากตรงนี้ได้</p>' : '';
+    }
+    if (payMe() || !v.other.linked) return '';
+    return '<div class="note-box qr-ask"><span>ใส่พร้อมเพย์ของคุณ ' + esc(v.other.name) + 'จะสแกนคืนได้ทันที</span>' +
+      '<button class="btn small" data-act="pay-set">' + icon('qr') + 'ใส่พร้อมเพย์</button></div>';
+  }
+
   /* ── แผ่นเลื่อนขึ้น ────────────────────────────────────────────────────────── */
   function openSheet(title, body, onMount) {
     sheet.innerHTML = '<div class="sheet-in"><div class="sheet-grip" aria-hidden="true"></div>' +
@@ -1205,7 +1424,7 @@
   }
 
   /* รายการ ยืม / คืน */
-  function entryForm(debtId, kind, id) {
+  function entryForm(debtId, kind, id, preset) {
     var d = S.debts.find(function (x) { return x.id === debtId; }), e = id ? d.entries.find(function (x) { return x.id === id; }) : null;
     var c = calc(d), p = plan(d, c), slip = e ? e.slip : null, blob = null;
     kind = e ? e.kind : kind;
@@ -1216,10 +1435,10 @@
       '<div class="seg kind" style="margin-top:12px" role="radiogroup" aria-label="ประเภท">' +
       '<label><input type="radio" name="kind" value="repay"' + (kind === 'repay' ? ' checked' : '') + '><span>คืนเงิน</span></label>' +
       '<label><input type="radio" name="kind" value="borrow"' + (kind === 'borrow' ? ' checked' : '') + '><span>ยืมเพิ่ม</span></label></div>' +
-      '<label class="field"><span>จำนวนเงิน (บาท)</span><input class="input money" name="amount" inputmode="decimal" autocomplete="off" placeholder="0" value="' + (e ? Number(e.amount) : '') + '"></label>' +
+      '<label class="field"><span>จำนวนเงิน (บาท)</span><input class="input money" name="amount" inputmode="decimal" autocomplete="off" placeholder="0" value="' + (e ? Number(e.amount) : preset && preset.amount ? preset.amount : '') + '"></label>' +
       '<div class="quick" id="quick">' + quick.map(function (q) { return '<button type="button" data-v="' + q[1] + '">' + q[0] + '</button>'; }).join('') + '</div>' +
       '<label class="field"><span>วันที่</span><input class="input" type="date" name="on_date" value="' + (e ? e.on_date : today()) + '" max="' + today() + '"></label>' +
-      '<label class="field"><span>บันทึก (ไม่ใส่ก็ได้)</span><input class="input" name="note" maxlength="200" placeholder="เช่น งวดเดือนนี้" value="' + esc(e ? e.note : '') + '"></label>' +
+      '<label class="field"><span>บันทึก (ไม่ใส่ก็ได้)</span><input class="input" name="note" maxlength="200" placeholder="เช่น งวดเดือนนี้" value="' + esc(e ? e.note : preset && preset.note ? preset.note : '') + '"></label>' +
       '<div class="field"><span>รูปสลิป (ไม่ใส่ก็ได้)</span><div class="slip-pick" id="slip-pick"></div>' +
       '<input type="file" accept="image/*" id="slip-file" class="visually-hidden" tabindex="-1"></div>' +
       '<p class="err" role="alert"></p><div class="btn-row"><button class="btn primary" type="submit">บันทึก</button></div></form>';
@@ -1513,6 +1732,8 @@
       case 'place-delete':
         if (!confirm('ลบที่นี้?')) return;
         return busy(btn, async function () { await S.api.placeDelete(id); closeSheet(); await locLoad(); render(); toast('ลบแล้ว'); });
+      case 'pay-set': return paySheet();
+      case 'pay-qr': return qrSheet(id);
       case 'push-on': return busy(btn, async function () { await pushOn(); await load(); render(); toast('เปิดแจ้งเตือนในเครื่องนี้แล้ว'); });
       case 'push-off':
         return busy(btn, async function () { await pushForget(); await load(); render(); toast('ปิดแจ้งเตือนในเครื่องนี้แล้ว'); });

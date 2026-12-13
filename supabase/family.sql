@@ -1062,3 +1062,69 @@ grant execute on function
   public.fam_loc_me(), public.fam_loc_list(), public.fam_loc_share(jsonb), public.fam_loc_update(jsonb),
   public.fam_loc_ping(uuid), public.fam_place_save(jsonb), public.fam_place_delete(uuid)
   to authenticated;
+
+-- ════════════════════════════════════════════════════════════════════════════
+--  พร้อมเพย์ (คืนเงินด้วย QR) — คนให้ยืมใส่เลขของตัวเอง คนที่ยังค้างเขาอยู่เห็นเพื่อสแกนจ่าย
+--  • QR สร้างในเครื่อง (pay.js) เลขไม่ถูกส่งไปที่ไหน
+--  • เห็นได้เฉพาะเจ้าของ + คนที่มีหนี้ค้างเจ้าของ (หนี้ยังไม่ปิด) ผู้ดูแลก็ไม่เห็นของคนอื่น
+-- ════════════════════════════════════════════════════════════════════════════
+create table if not exists public.member_pay (
+  member_id uuid primary key references public.members (id) on delete cascade,
+  kind      text not null check (kind in ('phone', 'id', 'ewallet')),
+  value     text not null check (value ~ '^[0-9]{10,15}$'),
+  at        timestamptz not null default now()
+);
+alter table public.member_pay enable row level security;
+revoke all on public.member_pay from anon, authenticated;
+
+-- เลขบัตรประชาชน 13 หลัก: หลักสุดท้ายคือเลขตรวจ (กันพิมพ์ผิดแล้วโอนไม่ถึง)
+create or replace function private.thai_id_ok(p text) returns boolean
+language plpgsql immutable set search_path = '' as $$
+declare s int := 0;
+begin
+  if p is null or p !~ '^[0-9]{13}$' then return false; end if;
+  for i in 1..12 loop s := s + substr(p, i, 1)::int * (14 - i); end loop;
+  return (11 - s % 11) % 10 = substr(p, 13, 1)::int;
+end $$;
+
+-- ใส่ / แก้ / ลบ (ส่งค่าว่าง) พร้อมเพย์ของตัวเอง
+create or replace function public.fam_pay_set(p_value text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_me uuid := private.my_mid();
+  d text := regexp_replace(coalesce(p_value, ''), '[^0-9]', '', 'g');
+  k text;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if d = '' then
+    delete from public.member_pay where member_id = v_me;
+    return null;
+  end if;
+  if d ~ '^0[689][0-9]{8}$' then k := 'phone';
+  elsif length(d) = 13 then
+    if not private.thai_id_ok(d) then raise exception 'เลขบัตร 13 หลักไม่ถูก ลองเช็กอีกครั้ง' using errcode = 'P0001'; end if;
+    k := 'id';
+  elsif length(d) = 15 then k := 'ewallet';
+  elsif length(d) = 10 then raise exception 'เบอร์มือถือต้องขึ้นต้นด้วย 06 08 หรือ 09' using errcode = 'P0001';
+  else raise exception 'ใส่เบอร์มือถือ 10 หลัก เลขบัตรประชาชน 13 หลัก หรือเลข e-Wallet 15 หลัก' using errcode = 'P0001';
+  end if;
+  insert into public.member_pay (member_id, kind, value) values (v_me, k, d)
+  on conflict (member_id) do update set kind = excluded.kind, value = excluded.value, at = now();
+  return jsonb_build_object('kind', k, 'value', d);
+end $$;
+
+-- ของตัวเอง + ของคนที่เรายังมีหนี้ (ยังไม่ปิด) อยู่ด้วย
+create or replace function public.fam_pay_list() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select case when private.my_mid() is null then null else jsonb_build_object(
+    'me', (select jsonb_build_object('kind', kind, 'value', value) from public.member_pay where member_id = private.my_mid()),
+    'lenders', coalesce((
+      select jsonb_object_agg(p.member_id, jsonb_build_object('kind', p.kind, 'value', p.value))
+        from public.member_pay p join public.members m on m.id = p.member_id and m.active
+       where exists (select 1 from public.debts d
+                      where d.lender = p.member_id and d.borrower = private.my_mid() and not d.closed)), '{}'::jsonb)) end
+$$;
+
+revoke all on function private.thai_id_ok(text) from public, anon, authenticated;
+revoke execute on function public.fam_pay_set(text), public.fam_pay_list() from public, anon;
+grant execute on function public.fam_pay_set(text), public.fam_pay_list() to authenticated;

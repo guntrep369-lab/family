@@ -576,3 +576,61 @@ test('ตำแหน่ง: เห็นเฉพาะคนที่เจ้
   await q('select private.housekeeping()');
   assert.equal(await one('select count(*)::int from public.locations'), 0);
 });
+
+test('พร้อมเพย์: เห็นเฉพาะเจ้าของ + คนที่ยังค้างเจ้าของ / ผู้ดูแลก็ไม่เห็น / ตรวจเลขก่อนเก็บ', async () => {
+  const { as, q, one, err, ids } = await family();
+  const id13 = (d12) => { let s = 0; for (let i = 0; i < 12; i++) s += +d12[i] * (13 - i); return d12 + ((11 - s % 11) % 10); };
+
+  // กันยืมแม่ · แม่ยังไม่ได้ใส่พร้อมเพย์
+  await as('gun');
+  const debt = await one('select public.fam_debt_save($1)', [{ other: ids.mom, i_am: 'borrower', title: 'ค่ารถ', first_amount: 5000 }]);
+  assert.deepEqual(await one('select public.fam_pay_list()'), { me: null, lenders: {} });
+
+  // คนนอก / ยังไม่อยู่ในบ้าน
+  await as('anon');
+  assert.match(await err("select public.fam_pay_set('0812345678')"), /permission denied/);
+  assert.match(await err('select public.fam_pay_list()'), /permission denied/);
+  await as('out');
+  assert.match(await err("select public.fam_pay_set('0812345678')"), /ยังไม่ได้อยู่ในบ้าน/);
+  assert.equal(await one('select public.fam_pay_list()'), null);
+
+  // แม่ใส่เลข — ตรวจก่อนเก็บ
+  await as('mom');
+  assert.match(await err("select public.fam_pay_set('02-123-45678')"), /06 08 หรือ 09/);
+  assert.match(await err("select public.fam_pay_set('12345')"), /10 หลัก/);
+  const good = id13('110170012345'), bad = good.slice(0, 12) + ((+good[12] + 1) % 10);
+  assert.match(await err('select public.fam_pay_set($1)', [bad]), /ไม่ถูก/);
+  assert.deepEqual(await one('select public.fam_pay_set($1)', [good]), { kind: 'id', value: good });
+  assert.deepEqual(await one("select public.fam_pay_set('004999000288505')"), { kind: 'ewallet', value: '004999000288505' });
+  assert.deepEqual(await one("select public.fam_pay_set(' 081-234-5678 ')"), { kind: 'phone', value: '0812345678' });
+  assert.deepEqual(await one('select public.fam_pay_list()'), { me: { kind: 'phone', value: '0812345678' }, lenders: {} });
+  assert.match(await err('select * from public.member_pay'), /permission denied/);
+
+  // กัน (คนยืม) เห็นของแม่ · เบียร์ไม่มีหนี้กับแม่ ไม่เห็น
+  await as('gun');
+  assert.deepEqual((await one('select public.fam_pay_list()')).lenders, { [ids.mom]: { kind: 'phone', value: '0812345678' } });
+  assert.match(await err('select * from public.member_pay'), /permission denied/);
+  await q("select public.fam_pay_set('0891112222')");
+  await as('sis');
+  assert.deepEqual(await one('select public.fam_pay_list()'), { me: null, lenders: {} });
+
+  // แม่ไม่ได้ยืมกัน → แม่ไม่เห็นพร้อมเพย์ของกัน (กันเป็นผู้ดูแลก็ไม่ได้ทำให้คนอื่นเห็น)
+  await as('mom');
+  assert.deepEqual((await one('select public.fam_pay_list()')).lenders, {});
+
+  // ปิดหนี้แล้ว = ไม่เห็นอีก · เปิดใหม่ = เห็น · แม่ถูกปิดบัญชี = ไม่เห็น
+  await as('gun');
+  await q('select public.fam_debt_save($1)', [{ id: debt, title: 'ค่ารถ', closed: true }]);
+  assert.deepEqual((await one('select public.fam_pay_list()')).lenders, {});
+  await q('select public.fam_debt_save($1)', [{ id: debt, title: 'ค่ารถ', closed: false }]);
+  assert.equal(Object.keys((await one('select public.fam_pay_list()')).lenders).length, 1);
+  await q('select public.fam_member_set($1, $2, $3, $4)', [ids.mom, 'แม่', 'member', false]);
+  assert.deepEqual((await one('select public.fam_pay_list()')).lenders, {});
+  await q('select public.fam_member_set($1, $2, $3, $4)', [ids.mom, 'แม่', 'member', true]);
+
+  // แม่ลบเลขออก (ส่งค่าว่าง) → กันไม่เห็นแล้ว
+  await as('mom');
+  assert.equal(await one("select public.fam_pay_set('')"), null);
+  await as('gun');
+  assert.deepEqual((await one('select public.fam_pay_list()')).lenders, {});
+});

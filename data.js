@@ -139,6 +139,9 @@
       pushDelete: function (endpoint) { return rpc('fam_push_delete', { p_endpoint: endpoint }); },
       prefsSet: function (p) { return rpc('fam_prefs_set', { p: p }); },
       pushTest: function () { return rpc('fam_push_test'); },
+      // พร้อมเพย์
+      payList: function () { return rpc('fam_pay_list'); },
+      paySet: function (v) { return rpc('fam_pay_set', { p_value: v }); },
     };
   }
 
@@ -203,6 +206,15 @@
       if (!D.members.some(function (m) { return m.role === 'admin' && m.active && m.user_id; })) throw new Error('ต้องเหลือผู้ดูแลที่ใช้งานอยู่อย่างน้อย 1 คน');
     }
     function copy(v) { return JSON.parse(JSON.stringify(v)); }
+    function pays() {
+      if (!D.pay) {
+        D.pay = {};
+        var mom = D.members.find(function (m) { return m.name === 'แม่'; });
+        if (mom) D.pay[mom.id] = { kind: 'phone', value: '0000000000' };
+        save();
+      }
+      return D.pay;
+    }
 
     return {
       demo: true,
@@ -542,6 +554,25 @@
         save(); return wait();
       },
       pushTest: function () { return wait(!!loc().subs[mid()]); },
+      // พร้อมเพย์ — แม่ในโหมดทดลองใช้เลขปลอม 000-000-0000 (ไม่มีบัญชีจริง โอนไม่ได้)
+      payList: function () {
+        var me = mid(), P = pays();
+        if (!me) return wait(null);
+        var lenders = {};
+        D.debts.forEach(function (d) {
+          var l = D.members.find(function (x) { return x.id === d.lender && x.active; });
+          if (d.borrower === me && !d.closed && l && P[l.id]) lenders[l.id] = P[l.id];
+        });
+        return wait(copy({ me: P[me] || null, lenders: lenders }));
+      },
+      paySet: function (v) {
+        var me = mid(), P = pays();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!G.FamPay.digits(v)) { delete P[me]; save(); return wait(null); }
+        var r = G.FamPay.parse(v);
+        if (r.error) return no(r.error);
+        P[me] = { kind: r.kind, value: r.value }; save(); return wait(copy(P[me]));
+      },
     };
 
     function iso() { return new Date().toISOString(); }

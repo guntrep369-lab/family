@@ -472,6 +472,26 @@ body.no-tabs:has(.pin-wrap) { background: var(--jade); }
 .prefs .check { align-items: flex-start; line-height: 1.35; }
 .prefs .check input { margin-top: 2px; flex: none; }
 
+/* พร้อมเพย์ — การ์ด QR ขาวล้วน (สแกนง่าย) ยอดตัวใหญ่ใต้ QR */
+.qr-card { margin-top: 6px; padding: 16px 14px 12px; border: 1px solid var(--rule); border-radius: 16px; background: #fff; text-align: center; }
+.qr-to { font-size: 16px; line-height: 1.5; }
+.qr-to b { font-size: 18px; }
+.qr-box { position: relative; display: inline-block; margin: 8px auto 2px; line-height: 0; min-height: 120px; }
+.qr-box canvas { display: block; max-width: 100%; height: auto; image-rendering: pixelated; transition: opacity .15s; }
+.qr-card.off canvas { opacity: .12; }
+.qr-demo { position: absolute; inset: 0; display: grid; place-items: center; font: 600 24px/1.25 var(--serif); color: #B3261E; rotate: -18deg; pointer-events: none; text-shadow: 0 0 6px #fff, 0 0 3px #fff, 0 0 1px #fff; }
+.qr-amt { font: 600 30px/1.25 var(--serif); color: var(--ink); min-height: 38px; }
+.qr-amt small { font-size: .55em; font-weight: 500; margin-right: 3px; color: var(--ink-2); }
+.qr-how { margin-top: 14px; border-top: 1px solid var(--rule); padding-top: 4px; }
+.qr-go { margin-top: 10px; }
+.qr-tip { margin-top: 10px; }
+.qr-ask { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.qr-ask .btn { flex: none; }
+.pay-row { display: flex; align-items: center; gap: 12px; }
+.pay-row svg { width: 26px; height: 26px; color: var(--jade); flex: none; }
+.pay-row b { font-size: 19px; letter-spacing: .02em; }
+.ok-text { color: var(--jade); min-height: 1.5em; margin-top: 6px; }
+
 @media (max-width: 380px) {
   body { font-size: 16px; }
   .book-cols, .line { grid-template-columns: 54px 1fr auto 74px; column-gap: 8px; padding-left: 12px; padding-right: 12px; }
