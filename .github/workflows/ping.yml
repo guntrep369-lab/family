@@ -1,0 +1,31 @@
+name: ปลุกฐานข้อมูล
+
+# Supabase แบบฟรีจะหลับถ้าไม่มีใครใช้ 7 วัน — เรียก fam_ping วันละครั้งกันหลับ
+# อ่าน url + publishable key จาก config.js (ค่าเดียวกับที่หน้าเว็บใช้ เปิดเผยได้) ไม่ต้องตั้ง secret
+on:
+  schedule:
+    - cron: '23 0 * * *'   # 07:23 เวลาไทย
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: config.js
+          sparse-checkout-cone-mode: false
+      - name: Ping Supabase
+        run: |
+          url=$(sed -nE "s/.*url: *'([^']*)'.*/\1/p" config.js | head -1)
+          key=$(sed -nE "s/.*anonKey: *'([^']*)'.*/\1/p" config.js | head -1)
+          if [ -z "$url" ] || [ -z "$key" ]; then echo "config.js ว่าง — ไม่มีอะไรให้ปลุก"; exit 0; fi
+          code=$(curl -sS -o out.txt -w '%{http_code}' -X POST "${url%/}/rest/v1/rpc/fam_ping" \
+            -H "apikey: $key" -H 'Content-Type: application/json' -d '{}')
+          echo "HTTP $code $(cat out.txt)"
+          [ "$code" = 200 ]
