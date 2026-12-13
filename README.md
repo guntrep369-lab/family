@@ -58,6 +58,7 @@
 | `lock.js` | รหัส 6 หลัก: บัญชีในเครื่องถูกเข้ารหัสด้วยรหัสนี้ (PBKDF2 + AES-GCM) |
 | `config.js` | ที่อยู่ฐานข้อมูล + publishable key (เปิดเผยได้) |
 | `art/` | ภาพประกอบ (Higgsfield ชุดที่ 1 · ลายพิมพ์ 2 สี) ไม่มีตัวหนังสือในภาพ |
+| `icons/`, `tools/make-icons.py`, `tools/icon-src/` | ไอคอนแอป: "บ้านเรา" ใต้หลังคาเรือนไทย (หลังคาจาก Higgsfield ตัวหนังสือฟอนต์ Chonburi) · แก้แล้วรัน `python tools/make-icons.py` |
 | `sw.js` | รับแจ้งเตือนตอนปิดแอป + แตะแล้วเปิดหน้าที่เกี่ยว |
 | `supabase/family.sql` | ตาราง + กฎสิทธิ์ทั้งหมด วางซ้ำได้ ไม่ลบข้อมูล |
 | `supabase/server.sql` | เฉพาะ Supabase จริง: pg_net + pg_cron + รหัสปลุกตัวส่ง + ตั้งเวลา (เช้า 9 โมง / ทุก 10 นาที) |
