@@ -68,11 +68,31 @@ create index if not exists debt_entries_debt on public.debt_entries (debt_id, on
 create index if not exists debt_entries_created_by on public.debt_entries (created_by);
 create index if not exists debt_entries_ok_by on public.debt_entries (ok_by);
 
+-- รหัสเชิญ 6 หลัก สำหรับคนที่ไม่มีอีเมล — 1 ชื่อมีได้ 1 รหัส ใช้ครั้งเดียว เก็บแค่ค่าแฮช
+create table if not exists public.invites (
+  member_id  uuid primary key references public.members (id) on delete cascade,
+  code_hash  text not null unique,
+  expires_at timestamptz not null,
+  created_by uuid references public.members (id) on delete set null,
+  at         timestamptz not null default now()
+);
+create index if not exists invites_created_by on public.invites (created_by);
+
+-- ใส่รหัสเชิญผิด — เกิน 20 ครั้งใน 1 ชั่วโมง ปิดรับรหัสเชิญทั้งบ้านชั่วคราว (กันสุ่มรหัส)
+create table if not exists public.invite_fails (
+  id bigint generated always as identity primary key,
+  at timestamptz not null default now()
+);
+create index if not exists invite_fails_at on public.invite_fails (at);
+
 alter table public.members enable row level security;
 alter table public.join_requests enable row level security;
 alter table public.debts enable row level security;
 alter table public.debt_entries enable row level security;
+alter table public.invites enable row level security;
+alter table public.invite_fails enable row level security;
 
+revoke all on public.invites, public.invite_fails from anon, authenticated;
 revoke all on public.members, public.join_requests from anon, authenticated;
 revoke all on public.debts, public.debt_entries from anon;
 revoke insert, update, delete, truncate on public.debts, public.debt_entries from authenticated;
@@ -144,7 +164,9 @@ language sql stable security definer set search_path = '' as $$
     'members', case when exists (select 1 from me where active) then (
         select coalesce(jsonb_agg(jsonb_build_object(
           'id', m.id, 'name', m.name, 'role', m.role, 'active', m.active, 'linked', m.user_id is not null,
-          'email', case when (select role from me) = 'admin' then m.email end) order by m.at), '[]'::jsonb)
+          'email', case when (select role from me) = 'admin' then m.email end,
+          'invite_until', case when (select role from me) = 'admin' then
+            (select i.expires_at from public.invites i where i.member_id = m.id and i.expires_at > now()) end) order by m.at), '[]'::jsonb)
         from public.members m)
       else '[]'::jsonb end,
     'requests', case when exists (select 1 from me where active and role = 'admin') then (
@@ -159,6 +181,9 @@ declare v_name text := left(trim(coalesce(p_name, '')), 40);
 begin
   if auth.uid() is null then raise exception 'ยังไม่ได้เข้าสู่ระบบ' using errcode = 'P0001'; end if;
   if v_name = '' then raise exception 'ใส่ชื่อก่อน' using errcode = 'P0001'; end if;
+  if coalesce(auth.jwt() ->> 'email', '') = '' then
+    raise exception 'ผู้ดูแลคนแรกต้องเข้าด้วยอีเมล (ไว้กู้บัญชีตอนเปลี่ยนเครื่อง)' using errcode = 'P0001';
+  end if;
   lock table public.members in exclusive mode;
   if exists (select 1 from public.members) then
     raise exception 'บ้านนี้มีผู้ดูแลแล้ว — กดขอเข้าบ้านแทน' using errcode = 'P0001';
@@ -177,6 +202,9 @@ begin
   if v_name = '' then raise exception 'ใส่ชื่อก่อน' using errcode = 'P0001'; end if;
   if exists (select 1 from public.members where user_id = auth.uid()) then
     raise exception 'บัญชีนี้อยู่ในบ้านแล้ว' using errcode = 'P0001';
+  end if;
+  if coalesce(auth.jwt() ->> 'email', '') = '' then
+    raise exception 'ขอรหัสเชิญจากผู้ดูแลในบ้านแทน' using errcode = 'P0001';
   end if;
   insert into public.join_requests (user_id, email, name)
   values (auth.uid(), coalesce(auth.jwt() ->> 'email', ''), v_name)
@@ -375,7 +403,103 @@ begin
   end if;
 end $$;
 
+-- ── รหัสเชิญ (คนที่ไม่มีอีเมล) ─────────────────────────────────────────────────────
+-- ผู้ดูแลสร้างรหัส 6 หลักให้ชื่อหนึ่ง → คนนั้นใส่รหัสในมือถือ → มือถือเครื่องนั้นผูกกับชื่อนั้น
+-- (บัญชีแบบไม่ใช้อีเมลของ Supabase) ลืมรหัส / เปลี่ยนเครื่อง = ผู้ดูแลสร้างรหัสใหม่ ข้อมูลเดิมอยู่ครบ
+create or replace function private.code_hash(p_code text) returns text
+language sql immutable set search_path = '' as $$
+  select encode(sha256(convert_to(regexp_replace(coalesce(p_code, ''), '\D', '', 'g'), 'UTF8')), 'hex')
+$$;
+
+create or replace function private.invite_blocked() returns boolean
+language sql stable security definer set search_path = '' as $$
+  select count(*) >= 20 from public.invite_fails where at > now() - interval '1 hour'
+$$;
+
+create or replace function private.invite_fail() returns void
+language sql volatile security definer set search_path = '' as $$
+  delete from public.invite_fails where at < now() - interval '1 day';
+  insert into public.invite_fails default values;
+$$;
+
+create or replace function public.fam_invite(p_member uuid) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare v_code text; v_exp timestamptz := now() + interval '3 days'; n int := 0;
+begin
+  if not private.is_admin() then raise exception 'เฉพาะผู้ดูแล' using errcode = 'P0001'; end if;
+  if not exists (select 1 from public.members where id = p_member) then
+    raise exception 'ไม่พบชื่อนี้ในบ้าน' using errcode = 'P0001';
+  end if;
+  delete from public.invites where expires_at < now();
+  loop
+    v_code := lpad(((('x' || substr(md5(gen_random_uuid()::text), 1, 12))::bit(48)::bigint) % 1000000)::text, 6, '0');
+    exit when not exists (select 1 from public.invites where code_hash = private.code_hash(v_code) and member_id <> p_member);
+    n := n + 1;
+    if n > 30 then raise exception 'สร้างรหัสไม่ได้ ลองใหม่' using errcode = 'P0001'; end if;
+  end loop;
+  insert into public.invites (member_id, code_hash, expires_at, created_by)
+  values (p_member, private.code_hash(v_code), v_exp, private.my_mid())
+  on conflict (member_id) do update set code_hash = excluded.code_hash, expires_at = excluded.expires_at,
+    created_by = excluded.created_by, at = now();
+  return jsonb_build_object('code', v_code, 'expires_at', v_exp);
+end $$;
+
+create or replace function public.fam_invite_cancel(p_member uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not private.is_admin() then raise exception 'เฉพาะผู้ดูแล' using errcode = 'P0001'; end if;
+  delete from public.invites where member_id = p_member;
+end $$;
+
+-- ดูว่ารหัสนี้เชิญใคร (ก่อนให้ตั้งรหัส 6 หลักของตัวเอง) — เรียกได้แม้ยังไม่เข้าระบบ
+create or replace function public.fam_invite_peek(p_code text) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare v_name text;
+begin
+  if private.invite_blocked() then
+    return jsonb_build_object('ok', false, 'msg', 'ใส่รหัสผิดหลายครั้งเกินไป รอ 1 ชั่วโมงแล้วลองใหม่');
+  end if;
+  select m.name into v_name from public.invites i join public.members m on m.id = i.member_id
+   where i.code_hash = private.code_hash(p_code) and i.expires_at > now();
+  if v_name is null then
+    perform private.invite_fail();
+    return jsonb_build_object('ok', false, 'msg', 'รหัสเชิญไม่ถูก หรือหมดอายุแล้ว');
+  end if;
+  return jsonb_build_object('ok', true, 'name', v_name);
+end $$;
+
+-- ใช้รหัสเชิญ: ผูกบัญชีที่เข้าอยู่ (ไม่มีอีเมลก็ได้) กับชื่อในบ้าน
+create or replace function public.fam_redeem(p_code text) returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare v_inv public.invites; v_name text;
+begin
+  if auth.uid() is null then raise exception 'ยังไม่ได้เข้าสู่ระบบ' using errcode = 'P0001'; end if;
+  if private.invite_blocked() then
+    return jsonb_build_object('ok', false, 'msg', 'ใส่รหัสผิดหลายครั้งเกินไป รอ 1 ชั่วโมงแล้วลองใหม่');
+  end if;
+  select * into v_inv from public.invites
+   where code_hash = private.code_hash(p_code) and expires_at > now() for update;
+  if not found then
+    perform private.invite_fail();
+    return jsonb_build_object('ok', false, 'msg', 'รหัสเชิญไม่ถูก หรือหมดอายุแล้ว');
+  end if;
+  if exists (select 1 from public.members where user_id = auth.uid() and id <> v_inv.member_id) then
+    return jsonb_build_object('ok', false, 'msg', 'บัญชีนี้เป็นของคนอื่นในบ้านอยู่แล้ว — ออกจากระบบก่อน');
+  end if;
+  update public.members set user_id = auth.uid(), email = coalesce(auth.jwt() ->> 'email', ''), active = true
+   where id = v_inv.member_id returning name into v_name;
+  delete from public.invites where member_id = v_inv.member_id;
+  delete from public.join_requests where user_id = auth.uid();
+  return jsonb_build_object('ok', true, 'name', v_name);
+end $$;
+
 -- ── สิทธิ์เรียกฟังก์ชัน ─────────────────────────────────────────────────────────
+revoke all on function private.code_hash(text), private.invite_blocked(), private.invite_fail()
+  from public, anon, authenticated;
+revoke execute on function public.fam_invite(uuid), public.fam_invite_cancel(uuid), public.fam_redeem(text) from public, anon;
+grant execute on function public.fam_invite(uuid), public.fam_invite_cancel(uuid), public.fam_redeem(text) to authenticated;
+revoke execute on function public.fam_invite_peek(text) from public;
+grant execute on function public.fam_invite_peek(text) to anon, authenticated;
 revoke execute on function
   public.fam_me(), public.fam_claim_first(text), public.fam_request(text),
   public.fam_approve(uuid, uuid, text), public.fam_reject(uuid), public.fam_add_person(text),

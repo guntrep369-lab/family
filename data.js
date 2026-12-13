@@ -13,6 +13,7 @@
     if (/Password should be at least|password.*(short|characters)/i.test(m)) return 'รหัสผ่านต้องยาวอย่างน้อย 6 ตัว';
     if (/valid email|invalid format|Unable to validate email/i.test(m)) return 'อีเมลไม่ถูกรูปแบบ';
     if (/Email not confirmed/i.test(m)) return 'บัญชียังไม่ได้ยืนยันอีเมล';
+    if (/anonymous sign-ins are disabled/i.test(m)) return 'ยังเข้าด้วยรหัสเชิญไม่ได้ — ผู้ดูแลต้องเปิด "Allow anonymous sign-ins" ใน Supabase ก่อน';
     if (/rate limit|too many/i.test(m)) return 'ลองบ่อยเกินไป รอสักครู่แล้วลองใหม่';
     if (/Failed to fetch|NetworkError|Load failed|network/i.test(m)) return 'ต่อเน็ตไม่ได้ — เช็กสัญญาณแล้วลองใหม่';
     if (/JWT expired|invalid jwt/i.test(m)) return 'หมดเวลาเข้าสู่ระบบ — เข้าใหม่อีกครั้ง';
@@ -46,11 +47,13 @@
     });
   }
 
-  async function supa(cfg) {
+  // store = ที่เก็บบัญชีที่เข้ารหัสด้วยรหัส 6 หลัก (lock.js)
+  async function supa(cfg, store) {
     var S = await loadSdk();
     var sb = S.createClient(cfg.url.replace(/\/$/, ''), cfg.anonKey, {
-      auth: { persistSession: true, autoRefreshToken: true, storageKey: 'fam:auth' },
+      auth: { persistSession: true, autoRefreshToken: true, storageKey: 'fam:auth', storage: store },
     });
+    async function check(r) { r = await r; if (!r || !r.ok) throw new Error((r && r.msg) || 'ทำไม่สำเร็จ'); return r; }
     async function rpc(fn, args) {
       var r = await sb.rpc(fn, args || {});
       if (r.error) throw fail(r.error);
@@ -62,8 +65,17 @@
       async session() {
         var r = await sb.auth.getSession();
         var s = r.data && r.data.session;
-        return s ? { id: s.user.id, email: s.user.email } : null;
+        return s ? { id: s.user.id, email: s.user.email || '' } : null;
       },
+      // เข้าแบบไม่ใช้อีเมล (ใช้คู่กับรหัสเชิญ)
+      async signInAnon() {
+        var r = await sb.auth.signInAnonymously();
+        if (r.error) throw fail(r.error);
+      },
+      invitePeek: function (code) { return check(rpc('fam_invite_peek', { p_code: code })); },
+      redeem: function (code) { return check(rpc('fam_redeem', { p_code: code })); },
+      invite: function (member) { return rpc('fam_invite', { p_member: member }); },
+      inviteCancel: function (member) { return rpc('fam_invite_cancel', { p_member: member }); },
       onSignedOut(cb) { sb.auth.onAuthStateChange(function (ev) { if (ev === 'SIGNED_OUT') cb(); }); },
       async signIn(email, pw) {
         var r = await sb.auth.signInWithPassword({ email: email, password: pw });
@@ -74,7 +86,7 @@
         if (r.error) throw fail(r.error);
         if (!r.data.session) throw new Error('ระบบยังรอยืนยันอีเมล — ผู้ดูแลต้องปิด "Confirm email" ใน Supabase ก่อน (หรืออีเมลนี้สมัครไว้แล้ว ลองกดเข้าสู่ระบบ)');
       },
-      async signOut() { await sb.auth.signOut(); },
+      async signOut() { try { await sb.auth.signOut({ scope: 'local' }); } catch (e) { /* ไม่มีเน็ตก็ออกจากเครื่องได้ */ } },
       me: function () { return rpc('fam_me'); },
       claimFirst: function (name) { return rpc('fam_claim_first', { p_name: name }); },
       request: function (name) { return rpc('fam_request', { p_name: name }); },
@@ -116,7 +128,7 @@
   }
 
   /* ══ ทดลอง — ข้อมูลอยู่ในเครื่องนี้ (ทำตามกฎเดียวกับฐานข้อมูลจริงแบบย่อ) ══════════ */
-  var DKEY = 'fam:demo:v2';
+  var DKEY = 'fam:demo:v3';
   function demoSeed() {
     var ids = { me: uuid(), mom: uuid(), sis: uuid() }, m = { me: uuid(), mom: uuid(), sis: uuid() };
     var now = new Date(), y = now.getFullYear(), mo = now.getMonth();
@@ -138,6 +150,7 @@
         { id: m.sis, user_id: ids.sis, email: 'sis@demo', name: 'น้องเบียร์', role: 'member', active: true, at: at },
       ],
       requests: [],
+      invites: [],
       debts: [{ id: debt, lender: m.mom, borrower: m.me, title: 'ค่าดาวน์รถ', plan_amount: 3000, plan_day: 25, note: '', closed: false, created_by: m.me, at: at }],
       entries: [
         E('borrow', 50000, day(9, 3), 'ดาวน์รถ', m.me, m.mom),
@@ -186,7 +199,39 @@
       },
       demoSwitch: function (uid) { D.session = uid; save(); return wait(); },
       demoReset: function () { localStorage.removeItem(DKEY); D = demoSeed(); save(); return wait(); },
-      session: function () { var u = user(); return wait(u ? { id: u.id, email: u.email } : null); },
+      session: function () { var u = user(); return wait(u ? { id: u.id, email: u.email || '' } : null); },
+      signInAnon: function () {
+        var u = { id: uuid(), email: '', pw: null }; D.users.push(u); D.session = u.id; save(); return wait();
+      },
+      invite: function (member) {
+        if (!admin()) return no('เฉพาะผู้ดูแล');
+        var code = String(Math.floor(Math.random() * 1e6)).padStart(6, '0'), exp = new Date(Date.now() + 3 * 864e5).toISOString();
+        D.invites = (D.invites || []).filter(function (i) { return i.member_id !== member; });
+        D.invites.push({ member_id: member, code: code, expires_at: exp });
+        save(); return wait({ code: code, expires_at: exp });
+      },
+      inviteCancel: function (member) {
+        if (!admin()) return no('เฉพาะผู้ดูแล');
+        D.invites = (D.invites || []).filter(function (i) { return i.member_id !== member; }); save(); return wait();
+      },
+      invitePeek: function (code) {
+        code = String(code).replace(/\D/g, '');
+        var i = (D.invites || []).find(function (x) { return x.code === code && x.expires_at > new Date().toISOString(); });
+        var m = i && D.members.find(function (x) { return x.id === i.member_id; });
+        return m ? wait({ ok: true, name: m.name }) : no('รหัสเชิญไม่ถูก หรือหมดอายุแล้ว');
+      },
+      redeem: function (code) {
+        var u = user(); code = String(code).replace(/\D/g, '');
+        if (!u) return no('ยังไม่ได้เข้าสู่ระบบ');
+        var i = (D.invites || []).find(function (x) { return x.code === code && x.expires_at > new Date().toISOString(); });
+        if (!i) return no('รหัสเชิญไม่ถูก หรือหมดอายุแล้ว');
+        var m = D.members.find(function (x) { return x.id === i.member_id; });
+        if (D.members.some(function (x) { return x.user_id === u.id && x !== m; })) return no('บัญชีนี้เป็นของคนอื่นในบ้านอยู่แล้ว — ออกจากระบบก่อน');
+        m.user_id = u.id; m.email = u.email || ''; m.active = true;
+        D.invites = D.invites.filter(function (x) { return x !== i; });
+        D.requests = D.requests.filter(function (r) { return r.user_id !== u.id; });
+        save(); return wait({ ok: true, name: m.name });
+      },
       onSignedOut: function () {},
       signIn: function (email, pw) {
         var u = D.users.find(function (x) { return x.email === String(email).trim().toLowerCase(); });
@@ -208,7 +253,9 @@
           me: m,
           request: u ? D.requests.find(function (r) { return r.user_id === u.id; }) || null : null,
           members: m && m.active ? D.members.map(function (x) {
-            return { id: x.id, name: x.name, role: x.role, active: x.active, linked: !!x.user_id, email: isAdmin ? x.email : null };
+            var inv = isAdmin && (D.invites || []).find(function (i) { return i.member_id === x.id && i.expires_at > new Date().toISOString(); });
+            return { id: x.id, name: x.name, role: x.role, active: x.active, linked: !!x.user_id, email: isAdmin ? x.email : null,
+              invite_until: inv ? inv.expires_at : null };
           }) : [],
           requests: isAdmin ? D.requests : [],
         }));
@@ -217,6 +264,7 @@
         var u = user(); name = clean(name, 40);
         if (!u) return no('ยังไม่ได้เข้าสู่ระบบ');
         if (!name) return no('ใส่ชื่อก่อน');
+        if (!u.email) return no('ผู้ดูแลคนแรกต้องเข้าด้วยอีเมล (ไว้กู้บัญชีตอนเปลี่ยนเครื่อง)');
         if (D.members.length) return no('บ้านนี้มีผู้ดูแลแล้ว — กดขอเข้าบ้านแทน');
         D.members.push({ id: uuid(), user_id: u.id, email: u.email, name: name, role: 'admin', active: true, at: new Date().toISOString() });
         save(); return wait();
@@ -224,6 +272,7 @@
       request: function (name) {
         var u = user(); name = clean(name, 40);
         if (!u) return no('ยังไม่ได้เข้าสู่ระบบ');
+        if (!u.email) return no('ขอรหัสเชิญจากผู้ดูแลในบ้านแทน');
         if (!name) return no('ใส่ชื่อก่อน');
         D.requests = D.requests.filter(function (r) { return r.user_id !== u.id; });
         D.requests.push({ user_id: u.id, email: u.email, name: name, at: new Date().toISOString() });

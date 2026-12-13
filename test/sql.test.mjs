@@ -34,6 +34,8 @@ const U = {
   mom: '22222222-2222-4222-8222-222222222222',
   sis: '33333333-3333-4333-8333-333333333333',
   out: '44444444-4444-4444-8444-444444444444',
+  phone: '55555555-5555-4555-8555-555555555555',   // บัญชีแบบไม่มีอีเมล (เข้าด้วยรหัสเชิญ)
+  phone2: '66666666-6666-4666-8666-666666666666',
 };
 
 async function setup() {
@@ -49,7 +51,8 @@ async function setup() {
     const id = U[who];
     await db.query('set role authenticated');
     await db.query("select set_config('request.jwt.claim.sub', $1, false), set_config('request.jwt.claims', $2, false)",
-      [id, JSON.stringify({ sub: id, email: who + '@x.th', role: 'authenticated' })]);
+      [id, JSON.stringify(who.startsWith('phone') ? { sub: id, role: 'authenticated', is_anonymous: true }
+        : { sub: id, email: who + '@x.th', role: 'authenticated' })]);
   }
   const q = async (sql, args) => (await db.query(sql, args)).rows;
   const one = async (sql, args) => Object.values((await q(sql, args))[0])[0];
@@ -204,4 +207,102 @@ test('ผู้ดูแลทำทุกอย่างของคนอื�
   assert.equal(me.empty, false);
   assert.equal(me.me, null);
   assert.equal((await q('select * from public.debts')).length, 0);
+});
+
+test('รหัสเชิญ: แม่ไม่มีอีเมล ใส่รหัส 6 หลักแล้วเห็นหนี้ / ใช้ซ้ำไม่ได้ / สุ่มรหัสไม่ได้', async () => {
+  const { as, q, one, err } = await setup();
+  await as('gun'); await q("select public.fam_claim_first('กัน')");
+  const momId = await one("select public.fam_add_person('แม่')");
+  const debt = await one('select public.fam_debt_save($1)', [{ other: momId, i_am: 'borrower', first_amount: 10000 }]);
+
+  // คนอื่นสร้างรหัสเชิญไม่ได้
+  await as('out');
+  assert.match(await err('select public.fam_invite($1)', [momId]), /เฉพาะผู้ดูแล/);
+  await as('anon');
+  assert.match(await err('select public.fam_invite($1)', [momId]), /permission denied/);
+  assert.match(await err("select public.fam_redeem('123456')"), /permission denied/);
+
+  await as('gun');
+  const inv = await one('select public.fam_invite($1)', [momId]);
+  assert.match(inv.code, /^\d{6}$/);
+  assert.ok((await one('select public.fam_me()')).members.find(m => m.id === momId).invite_until);
+  await as('owner');
+  assert.equal((await q('select code_hash from public.invites'))[0].code_hash.length, 64); // เก็บแค่แฮช ไม่เก็บรหัส
+
+  // ยังไม่เข้าระบบก็ดูได้ว่ารหัสเชิญใคร — รหัสผิดไม่บอกอะไร
+  await as('anon');
+  assert.deepEqual(await one('select public.fam_invite_peek($1)', [inv.code]), { ok: true, name: 'แม่' });
+  const wrong = inv.code === '000000' ? '000001' : '000000';
+  assert.equal((await one('select public.fam_invite_peek($1)', [wrong])).ok, false);
+
+  // มือถือแม่ (ไม่มีอีเมล) ใช้รหัส → เห็นหนี้ / แต่ขอเข้าบ้านหรือเป็นผู้ดูแลคนแรกเองไม่ได้
+  await as('phone');
+  assert.match(await err("select public.fam_request('แม่')"), /รหัสเชิญ/);
+  assert.match(await err("select public.fam_claim_first('แม่')"), /อีเมล/);
+  assert.equal((await q('select * from public.debts')).length, 0);
+  const r = await one('select public.fam_redeem($1)', [inv.code.slice(0, 3) + ' ' + inv.code.slice(3)]); // เว้นวรรคได้
+  assert.deepEqual(r, { ok: true, name: 'แม่' });
+  assert.equal((await q('select * from public.debts')).length, 1);
+  const me = await one('select public.fam_me()');
+  assert.equal(me.me.id, momId);
+  assert.equal(me.me.email, '');
+  await q('select public.fam_entry_ok($1, true)', [(await q('select id from public.debt_entries'))[0].id]);
+
+  // รหัสใช้ซ้ำไม่ได้
+  await as('phone2');
+  assert.equal((await one('select public.fam_redeem($1)', [inv.code])).ok, false);
+  assert.equal((await q('select * from public.debts')).length, 0);
+
+  // แม่เปลี่ยนเครื่อง: ผู้ดูแลสร้างรหัสใหม่ → เครื่องใหม่ได้ข้อมูลเดิม เครื่องเก่าหลุด
+  await as('gun');
+  const inv2 = await one('select public.fam_invite($1)', [momId]);
+  await as('phone2');
+  assert.equal((await one('select public.fam_redeem($1)', [inv2.code])).ok, true);
+  assert.equal((await q('select * from public.debts')).length, 1);
+  assert.equal((await q('select * from public.debt_entries where ok_at is not null')).length, 1);
+  await as('phone');
+  assert.equal((await q('select * from public.debts')).length, 0);
+  assert.equal((await one('select public.fam_me()')).me, null);
+
+  // บัญชีที่เป็นคนอื่นในบ้านอยู่แล้ว ใช้รหัสของอีกชื่อไม่ได้
+  await as('gun');
+  const sisId = await one("select public.fam_add_person('น้อง')");
+  const inv3 = await one('select public.fam_invite($1)', [sisId]);
+  await as('phone2');
+  assert.match((await one('select public.fam_redeem($1)', [inv3.code])).msg, /คนอื่นในบ้าน/);
+  // ผู้ดูแลยกเลิกรหัสได้
+  await as('gun');
+  await q('select public.fam_invite_cancel($1)', [sisId]);
+  await as('anon');
+  assert.equal((await one('select public.fam_invite_peek($1)', [inv3.code])).ok, false);
+
+  // หมดอายุ
+  await as('gun');
+  const inv4 = await one('select public.fam_invite($1)', [sisId]);
+  await as('owner');
+  await q("update public.invites set expires_at = now() - interval '1 minute'");
+  await as('anon');
+  assert.equal((await one('select public.fam_invite_peek($1)', [inv4.code])).ok, false);
+});
+
+test('รหัสเชิญ: ใส่ผิดเกิน 20 ครั้งใน 1 ชั่วโมง ปิดรับชั่วคราว แม้รหัสถูก', async () => {
+  const { as, q, one } = await setup();
+  await as('gun'); await q("select public.fam_claim_first('กัน')");
+  const momId = await one("select public.fam_add_person('แม่')");
+  const inv = await one('select public.fam_invite($1)', [momId]);
+  await as('anon');
+  let n = 0;
+  for (let i = 0; n < 20; i++) {
+    const c = String(i).padStart(6, '0');
+    if (c === inv.code) continue;
+    assert.equal((await one('select public.fam_invite_peek($1)', [c])).ok, false);
+    n++;
+  }
+  assert.match((await one('select public.fam_invite_peek($1)', [inv.code])).msg, /รอ 1 ชั่วโมง/);
+  await as('phone');
+  assert.match((await one('select public.fam_redeem($1)', [inv.code])).msg, /รอ 1 ชั่วโมง/);
+  await as('owner');
+  await q("update public.invite_fails set at = now() - interval '2 hours'");
+  await as('phone');
+  assert.equal((await one('select public.fam_redeem($1)', [inv.code])).ok, true);
 });

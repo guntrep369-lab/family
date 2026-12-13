@@ -4,7 +4,7 @@
 (function (G) {
   'use strict';
 
-  var S = { api: null, sess: null, info: null, debts: [], stamped: null, install: null };
+  var S = { api: null, sess: null, info: null, debts: [], stamped: null, install: null, pin: null, lock: null };
   var $ = function (s, el) { return (el || document).querySelector(s); };
   var app = $('#app'), sheet = $('#sheet'), toastEl = $('#toast');
 
@@ -46,6 +46,11 @@
     slip: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/>',
     more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
     pen: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
+    lock: '<rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.5" r="1.2"/>',
+    key: '<circle cx="8" cy="14" r="4"/><path d="m11 11 8-8M16 6l2.5 2.5M14 8l2 2"/>',
+    del: '<path d="M9 5h11v14H9l-6-7z"/><path d="m12.5 9.5 5 5M17.5 9.5l-5 5"/>',
+    share: '<path d="M12 15V3M7.5 7.5 12 3l4.5 4.5"/><path d="M5 12v8h14v-8"/>',
+    copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
   };
   function icon(n, cls) {
     return '<svg class="' + (cls || '') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + IC[n] + '</svg>';
@@ -134,6 +139,7 @@
   async function load() {
     S.sess = await S.api.session();
     S.info = S.sess ? await S.api.me() : null;
+    if (S.info && S.info.me && S.lock.unlocked()) localStorage.setItem(whoKey(), S.info.me.name);
     S.debts = S.info && S.info.me && S.info.me.active ? await S.api.debts() : [];
   }
   async function reload() {
@@ -150,8 +156,9 @@
   }
 
   function render() {
+    S.pin = null;
     document.body.classList.remove('no-tabs');
-    if (!S.sess) return paintLogin();
+    if (!S.sess) return paintStart();
     var m = me();
     if (!m || !m.active) { document.body.classList.add('no-tabs'); return paintJoin(); }
     var r = route(), html;
@@ -181,20 +188,54 @@
     }
   }
 
-  /* หน้าเข้าสู่ระบบ — ปกสมุด */
+  /* ── เข้าแอป ──────────────────────────────────────────────────────────────
+   * เปิดแอป → ใส่รหัส 6 หลักของเครื่องนี้ (เหมือนแอปธนาคาร)
+   * ครั้งแรกในเครื่อง → รหัสเชิญ 6 หลักจากผู้ดูแล (ไม่ต้องมีอีเมล) หรือ อีเมล + รหัสผ่าน → ตั้งรหัส 6 หลัก */
+  function whoKey() { return (S.demo ? 'fam:demo:' : 'fam:') + 'who'; }
+  async function leave(msg) { // ออกจากเครื่องนี้ แล้วกลับหน้าแรก
+    closeSheet();
+    S.leaving = true;
+    try { await S.api.signOut(); } finally { S.leaving = false; }
+    S.lock.wipe(); localStorage.removeItem(whoKey());
+    S.sess = null; S.info = null; S.debts = [];
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+    paintStart(msg);
+  }
+  function lineNote() {
+    if (!/\bLine\//i.test(navigator.userAgent)) return '';
+    var ext = location.href.replace(/#.*$/, '') + (location.search ? '&' : '?') + 'openExternalBrowser=1';
+    return '<p class="note-box" style="margin:0 0 14px">เปิดจาก LINE อยู่ <a href="' + esc(ext) + '">เปิดใน Chrome / Safari</a> จะติดตั้งเป็นแอปได้</p>';
+  }
+  function cover() {
+    return '<section class="cover"><div class="cover-in">' +
+      '<h1 class="cover-title">บ้านเรา</h1><div class="cover-line"></div>' +
+      '<p class="cover-sub">จดเงินที่ยืมกันในบ้าน<br>ดูยอดค้างได้ทุกเมื่อจากมือถือ</p></div></section>';
+  }
+
+  /* หน้าแรกของเครื่องที่ยังไม่ได้เข้า */
+  function paintStart(msg) {
+    S.pin = null;
+    document.body.classList.add('no-tabs');
+    app.innerHTML = cover() + '<div class="login"><div class="page">' +
+      (msg ? '<p class="note-box" role="alert" style="margin:0 0 14px">' + esc(msg) + '</p>' : '') +
+      lineNote() +
+      (S.demo ? '<p class="note-box" style="margin:0 0 14px">โหมดทดลอง: อีเมล me@demo รหัสผ่าน demo</p>' : '') +
+      '<button class="btn primary wide" data-act="go-code">ใส่รหัสเชิญ 6 หลัก</button>' +
+      '<p class="hint" style="text-align:center;margin-top:8px">ไม่มีอีเมลก็ใช้ได้ ขอรหัสเชิญจากผู้ดูแลในบ้าน</p>' +
+      '<div class="or"><span>หรือ</span></div>' +
+      '<button class="btn wide" data-act="go-email">เข้าด้วยอีเมล</button>' +
+      '</div></div>';
+  }
+
+  /* อีเมล + รหัสผ่าน (ผู้ดูแล / คนที่มีอีเมล) */
   function paintLogin(mode) {
+    S.pin = null;
     mode = mode || 'in';
     document.body.classList.add('no-tabs');
-    var inLine = /\bLine\//i.test(navigator.userAgent);
-    var ext = location.href.replace(/#.*$/, '') + (location.search ? '&' : '?') + 'openExternalBrowser=1';
-    app.innerHTML =
-      '<section class="cover"><div class="cover-in">' +
-      '<h1 class="cover-title">บ้านเรา</h1><div class="cover-line"></div>' +
-      '<p class="cover-sub">จดเงินที่ยืมกันในบ้าน<br>ดูยอดค้างได้ทุกเมื่อจากมือถือ</p>' +
-      '</div></section>' +
+    app.innerHTML = cover() +
       '<div class="login"><form class="page" id="login-form" novalidate>' +
-      (S.api.demo ? '<p class="note-box" style="margin:0 0 14px">โหมดทดลอง: ใช้ me@demo / demo</p>' : '') +
-      (inLine ? '<p class="note-box" style="margin:0 0 14px">เปิดจาก LINE อยู่ — <a href="' + esc(ext) + '">เปิดใน Chrome / Safari</a> จะติดตั้งเป็นแอปได้และไม่ต้องเข้าระบบบ่อย</p>' : '') +
+      '<button type="button" class="back" data-act="go-start">' + icon('back') + 'กลับ</button>' +
+      (S.demo ? '<p class="note-box" style="margin:0 0 14px">โหมดทดลอง: ใช้ me@demo / demo</p>' : '') +
       '<div class="seg" role="radiogroup" aria-label="เลือก">' +
       '<label><input type="radio" name="mode" value="in"' + (mode === 'in' ? ' checked' : '') + '><span>เข้าสู่ระบบ</span></label>' +
       '<label><input type="radio" name="mode" value="up"' + (mode === 'up' ? ' checked' : '') + '><span>สมัครใหม่</span></label>' +
@@ -204,8 +245,8 @@
       '<input class="input" type="password" name="pw" autocomplete="' + (mode === 'up' ? 'new-password' : 'current-password') + '" required minlength="6">' +
       '<button type="button" data-act="show-pw" aria-label="แสดงรหัสผ่าน">แสดง</button></div></label>' +
       '<p class="err" id="login-err" role="alert"></p>' +
-      '<button class="btn primary wide" style="margin-top:18px" type="submit">' + (mode === 'up' ? 'สมัครและเข้าบ้าน' : 'เข้าสู่ระบบ') + '</button>' +
-      (mode === 'up' ? '<p class="hint">สมัครแล้ว ผู้ดูแลในบ้านต้องกดรับก่อน จึงจะเห็นข้อมูล</p>' : '<p class="hint">ลืมรหัสผ่าน: สมัครใหม่ด้วยอีเมลอื่น แล้วบอกผู้ดูแลให้ผูกกับชื่อเดิม ข้อมูลเดิมไม่หาย</p>') +
+      '<button class="btn primary wide" style="margin-top:18px" type="submit">' + (mode === 'up' ? 'สมัคร' : 'เข้าสู่ระบบ') + '</button>' +
+      '<p class="hint">' + (mode === 'up' ? 'สมัครแล้ว ผู้ดูแลในบ้านต้องกดรับก่อน จึงจะเห็นข้อมูล' : 'ขั้นต่อไปจะให้ตั้งรหัส 6 หลัก ไว้เปิดแอปในเครื่องนี้') + '</p>' +
       '</form></div>';
     var f = $('#login-form');
     f.addEventListener('change', function (e) {
@@ -220,8 +261,131 @@
         if (mode === 'up') await S.api.signUp(email, pw); else await S.api.signIn(email, pw);
         localStorage.setItem('fam:email', email);
         await load();
-        render();
+        paintPinCreate({ name: me() && me().name });
       }).catch(function (x) { err.textContent = G.FamData.thaiError(x); });
+    });
+  }
+
+  /* แป้นตัวเลข 6 หลัก — o: {title, sub, left: [ป้าย, fn], done(pin) → Promise, fail(err) → ข้อความ} */
+  function pinScreen(o) {
+    document.body.classList.add('no-tabs');
+    var val = '', working = false, keys = '';
+    for (var n = 1; n <= 9; n++) keys += '<button type="button" data-k="' + n + '">' + n + '</button>';
+    keys += (o.left ? '<button type="button" class="pad-txt" data-k="L">' + esc(o.left[0]) + '</button>' : '<span></span>') +
+      '<button type="button" data-k="0">0</button>' +
+      '<button type="button" class="pad-txt" data-k="B" aria-label="ลบตัวเลข">' + icon('del') + '</button>';
+    app.innerHTML = '<main class="pin-wrap"><div class="pin">' +
+      '<div class="pin-mark" aria-hidden="true">' + icon(o.mark || 'lock') + '</div>' +
+      '<h1 id="pin-title">' + esc(o.title) + '</h1>' +
+      '<p class="muted pin-sub">' + esc(o.sub || '') + '</p>' +
+      '<div class="dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>' +
+      '<p class="pin-msg" role="alert" aria-live="assertive">' + esc(o.msg || '') + '</p>' +
+      '<div class="pad" role="group" aria-labelledby="pin-title">' + keys + '</div>' +
+      (o.foot || '') + '</div></main>';
+    var dots = app.querySelectorAll('.dots i'), msg = $('.pin-msg', app), box = $('.dots', app);
+    function draw() { for (var i = 0; i < 6; i++) dots[i].classList.toggle('on', i < val.length); }
+    async function submit() {
+      working = true; msg.textContent = o.wait || 'กำลังเปิด…'; msg.classList.remove('bad');
+      try { await o.done(val); }
+      catch (e) {
+        if (!app.contains(box)) return; // ไปหน้าอื่นแล้ว
+        var t = o.fail ? o.fail(e) : G.FamData.thaiError(e);
+        if (t == null) return;
+        msg.textContent = t; msg.classList.add('bad');
+        box.classList.remove('shake'); void box.offsetWidth; box.classList.add('shake');
+        val = ''; draw();
+      } finally { working = false; }
+    }
+    S.pin = {
+      key: function (k) {
+        if (working) return;
+        if (k === 'L') return o.left && o.left[1]();
+        if (k === 'B') { val = val.slice(0, -1); draw(); return; }
+        if (val.length >= 6) return;
+        val += k; draw();
+        if (val.length === 6) submit();
+      },
+      fill: function (code) { val = code; draw(); submit(); },
+    };
+    draw();
+  }
+
+  /* เปิดแอป: ใส่รหัส 6 หลักของเครื่องนี้ */
+  function paintUnlock() {
+    var name = localStorage.getItem(whoKey());
+    pinScreen({
+      title: 'ใส่รหัส 6 หลัก', sub: name ? 'สวัสดี ' + name : 'บ้านเรา',
+      left: ['ลืมรหัส', function () {
+        if (confirm('ลืมรหัส: เครื่องนี้จะออกจากระบบ แล้วเข้าใหม่ด้วยรหัสเชิญจากผู้ดูแล หรืออีเมล ข้อมูลในบ้านไม่หาย ทำต่อไหม?')) leave();
+      }],
+      done: async function (pin) {
+        await S.lock.unlock(pin);
+        await load();
+        if (!S.sess) return leave('เครื่องนี้หลุดจากระบบ เข้าใหม่อีกครั้ง');
+        S.seen = Date.now(); render();
+      },
+      fail: function (e) {
+        if (e.left === undefined) return G.FamData.thaiError(e);
+        if (e.left <= 0) { leave(e.message + ' — เข้าใหม่ด้วยรหัสเชิญจากผู้ดูแล หรืออีเมล'); return null; }
+        return e.left <= 3 ? 'รหัสไม่ถูก เหลืออีก ' + e.left + ' ครั้ง' : 'รหัสไม่ถูก';
+      },
+    });
+  }
+
+  /* รหัสเชิญ 6 หลักจากผู้ดูแล */
+  function paintCode(prefill) {
+    pinScreen({
+      mark: 'key', title: 'ใส่รหัสเชิญ', sub: 'รหัส 6 หลักที่ได้จากผู้ดูแลในบ้าน', wait: 'กำลังเช็กรหัส…',
+      left: ['กลับ', function () { paintStart(); }],
+      done: async function (code) {
+        var r = await S.api.invitePeek(code);
+        paintPinCreate({ name: r.name, invite: code });
+      },
+    });
+    if (prefill) S.pin.fill(prefill);
+  }
+
+  /* ลิงก์เชิญเปิดในเครื่องที่มีบัญชีอยู่แล้ว */
+  function paintInviteSwitch(code) {
+    S.pin = null;
+    document.body.classList.add('no-tabs');
+    app.innerHTML = '<main class="main"><div class="page" style="margin-top:24px;padding:24px 20px">' +
+      '<h1>ใช้รหัสเชิญในเครื่องนี้?</h1><p class="muted" style="margin-top:8px">เครื่องนี้มีคนเข้าระบบไว้แล้ว ถ้าใช้รหัสเชิญ คนเดิมจะออกจากเครื่องนี้ (ข้อมูลไม่หาย)</p>' +
+      '<div class="btn-row" style="margin-top:18px"><button class="btn primary" data-act="invite-here" data-code="' + esc(code) + '">ใช้รหัสเชิญ</button>' +
+      '<button class="btn" data-act="go-unlock">ไม่ใช้ เปิดของเดิม</button></div></div></main>';
+  }
+
+  /* ตั้งรหัส 6 หลัก (2 รอบ) — ctx: {name, invite, change} */
+  function paintPinCreate(ctx, msg) {
+    var first = null;
+    pinScreen({
+      title: ctx.change ? 'ตั้งรหัสใหม่ 6 หลัก' : 'ตั้งรหัส 6 หลัก', msg: msg,
+      sub: (ctx.name ? 'สวัสดี ' + ctx.name + '\n' : '') + 'ใช้รหัสนี้เปิดแอปในเครื่องนี้ทุกครั้ง',
+      left: ctx.change ? ['ยกเลิก', function () { render(); }] : ['ยกเลิก', function () { leave(); }],
+      wait: ' ',
+      done: async function (pin) {
+        if (S.lock.weak(pin)) throw new Error('รหัสนี้เดาง่ายไป ลองเลขอื่น');
+        first = pin;
+        pinScreen({
+          title: 'ใส่รหัสเดิมอีกครั้ง', sub: 'กันกดผิด',
+          left: ['เริ่มใหม่', function () { paintPinCreate(ctx); }],
+          wait: 'กำลังบันทึก…',
+          done: async function (pin2) {
+            if (pin2 !== first) return paintPinCreate(ctx, 'รหัสสองครั้งไม่ตรงกัน ตั้งใหม่อีกครั้ง');
+            if (ctx.invite) {
+              await S.api.signInAnon();
+              try { await S.api.redeem(ctx.invite); }
+              catch (e) { await S.api.signOut(); paintStart(G.FamData.thaiError(e)); return; }
+            }
+            await S.lock.create(pin2);
+            await load();
+            S.seen = Date.now();
+            if (!ctx.change) location.hash = '#home';
+            render();
+            toast(ctx.change ? 'เปลี่ยนรหัสแล้ว' : 'ตั้งรหัสแล้ว ครั้งหน้าเปิดแอปใส่รหัสนี้');
+          },
+        });
+      },
     });
   }
 
@@ -230,6 +394,9 @@
     var i = S.info || {}, body;
     if (i.me && !i.me.active) {
       body = '<h1>บัญชีนี้ถูกปิดอยู่</h1><p class="muted" style="margin-top:8px">บอกผู้ดูแลในบ้านให้เปิดให้ใหม่</p>';
+    } else if (!S.sess.email) {
+      body = '<h1>เครื่องนี้ไม่ได้ผูกกับชื่อในบ้านแล้ว</h1><p class="muted" style="margin-top:8px">อาจมีการใช้รหัสเชิญชื่อเดียวกันในเครื่องอื่น ขอรหัสเชิญใหม่จากผู้ดูแลในบ้าน</p>' +
+        '<div class="btn-row" style="margin-top:18px"><button class="btn primary" data-act="invite-here">ใส่รหัสเชิญใหม่</button></div>';
     } else if (i.request) {
       body = '<h1>ส่งคำขอแล้ว</h1><p class="muted" style="margin-top:8px">รอผู้ดูแลในบ้านกดรับ "' + esc(i.request.name) + '" แล้วกดเช็กอีกครั้ง</p>' +
         '<div class="btn-row" style="margin-top:18px"><button class="btn primary" data-act="recheck">เช็กอีกครั้ง</button></div>';
@@ -243,7 +410,7 @@
         '<button class="btn primary wide" style="margin-top:18px" type="submit">' + (i.empty ? 'เริ่มเลย' : 'ส่งคำขอ') + '</button></form>';
     }
     app.innerHTML = '<main class="main"><div class="page" style="margin-top:24px;padding:24px 20px">' + body +
-      '<p class="hint" style="margin-top:22px">เข้าด้วย ' + esc(S.sess.email) + ' · <button class="btn quiet small" data-act="logout">ออกจากระบบ</button></p></div></main>';
+      '<p class="hint" style="margin-top:22px">' + (S.sess.email ? 'เข้าด้วย ' + esc(S.sess.email) + ' · ' : '') + '<button class="btn quiet small" data-act="logout">ออกจากระบบ</button></p></div></main>';
     var f = $('#join-form');
     if (f) f.addEventListener('submit', function (e) {
       e.preventDefault();
@@ -384,8 +551,9 @@
     var m = me(), admin = m.role === 'admin', i = S.info;
     var h = '<div class="page-head"><h1>ฉัน</h1></div>' +
       '<section class="page"><ul class="people"><li><span class="ava">' + esc(initial(m.name)) + '</span>' +
-      '<span class="who"><b>' + esc(m.name) + '</b>' + (admin ? '<span class="chip">ผู้ดูแล</span>' : '') + '<br><span class="muted small">' + esc(S.sess.email) + '</span></span>' +
-      '<button class="btn small" data-act="my-name">เปลี่ยนชื่อ</button></li></ul></section>';
+      '<span class="who"><b>' + esc(m.name) + '</b>' + (admin ? '<span class="chip">ผู้ดูแล</span>' : '') + '<br><span class="muted small">' + (S.sess.email ? esc(S.sess.email) : 'เข้าด้วยรหัสเชิญ') + '</span></span>' +
+      '<button class="btn small" data-act="my-name">เปลี่ยนชื่อ</button></li></ul>' +
+      '<div class="pin-row">' + icon('lock') + '<span>เปิดแอปด้วยรหัส 6 หลัก</span><button class="btn small" data-act="pin-change">เปลี่ยนรหัส</button></div></section>';
 
     if (admin && i.requests.length) {
       h += '<section class="page"><div class="page-head"><h2>ขอเข้าบ้าน</h2></div><ul class="people">' + i.requests.map(function (r) {
@@ -400,10 +568,13 @@
           (x.role === 'admin' ? '<span class="chip">ผู้ดูแล</span>' : '') +
           (!x.linked ? '<span class="chip amber">ยังไม่มีบัญชี</span>' : '') +
           (!x.active ? '<span class="chip grey">ปิดแล้ว</span>' : '') +
-          (admin && x.email ? '<br><span class="muted small">' + esc(x.email) + '</span>' : '') + '</span>' +
-          (admin && x.id !== m.id ? '<button class="btn small quiet" data-act="person" data-id="' + x.id + '">แก้</button>' : '') + '</li>';
+          (admin && x.invite_until ? '<span class="chip">ส่งรหัสเชิญแล้ว</span>' : '') +
+          (admin && x.linked ? '<br><span class="muted small">' + (x.email ? esc(x.email) : 'เข้าด้วยรหัสเชิญ') + '</span>' : '') + '</span>' +
+          (admin && x.id !== m.id ? '<span class="row-acts">' +
+            '<button class="btn small' + (x.linked ? ' quiet' : ' primary') + '" data-act="invite" data-id="' + x.id + '">' + icon('key') + 'รหัสเชิญ</button>' +
+            '<button class="btn small quiet" data-act="person" data-id="' + x.id + '">แก้</button></span>' : '') + '</li>';
       }).join('') + '</ul>' +
-      (admin ? '<p class="hint">เพิ่มชื่อคนที่ยังไม่มีบัญชีไว้ก่อนได้ เช่น แม่ แล้วจดหนี้ได้เลย พอแม่สมัคร ให้กด "ผูกกับชื่อแม่" ตอนรับเข้าบ้าน</p>' : '') +
+      (admin ? '<p class="hint">เพิ่มชื่อไว้ก่อนได้ เช่น แม่ แล้วจดหนี้ได้เลย จากนั้นกด "รหัสเชิญ" ส่งให้แม่ทาง LINE แม่ใส่รหัสในมือถือก็เข้าได้ ไม่ต้องมีอีเมล ใครเปลี่ยนเครื่องหรือลืมรหัส กดรหัสเชิญให้ใหม่ ข้อมูลเดิมอยู่ครบ</p>' : '') +
       '</section>';
 
     var ios = /iphone|ipad|ipod/i.test(navigator.userAgent), standalone = G.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
@@ -627,6 +798,34 @@
     });
   }
 
+  /* รหัสเชิญ: ผู้ดูแลสร้างให้ชื่อหนึ่ง → ส่ง LINE → คนนั้นใส่รหัสในมือถือ */
+  function inviteLink(code) { return location.origin + location.pathname + location.search + '#invite=' + code; }
+  async function inviteSheet(id, btn) {
+    var m = members().find(function (x) { return x.id === id; });
+    if (!m) return;
+    if (m.linked && !confirm(m.name + ' มีมือถือที่เข้าอยู่แล้ว ถ้า' + m.name + 'ใช้รหัสเชิญใหม่ เครื่องเดิมจะหลุด (ใช้ตอนเปลี่ยนเครื่องหรือลืมรหัส) สร้างรหัสใหม่ไหม?')) return;
+    var r = await busy(btn, function () { return S.api.invite(id); });
+    var until = new Date(r.expires_at).toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric', month: 'short' }) + ' ' +
+      new Date(r.expires_at).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+    var link = inviteLink(r.code);
+    var msg = m.name + ' เข้าแอปบ้านเราได้เลย\n1) กดลิงก์ ' + link + '\n2) ใส่รหัสเชิญ ' + r.code.slice(0, 3) + ' ' + r.code.slice(3) +
+      '\n3) ตั้งรหัส 6 หลักของตัวเอง ไว้เปิดแอปครั้งต่อไป\n(รหัสเชิญใช้ได้ครั้งเดียว ถึง ' + until + ')';
+    var b = '<p class="muted">ส่งรหัสนี้ให้ ' + esc(m.name) + ' ใช้ได้ครั้งเดียว ถึง ' + esc(until) + '</p>' +
+      '<div class="invite-code" aria-label="รหัสเชิญ ' + r.code.split('').join(' ') + '">' + r.code.slice(0, 3) + '<span></span>' + r.code.slice(3) + '</div>' +
+      '<div class="btn-row"><a class="btn primary" href="https://line.me/R/share?text=' + encodeURIComponent(msg) + '" target="_blank" rel="noopener">ส่งทาง LINE</a>' +
+      '<button class="btn" type="button" id="inv-copy">' + icon('copy') + 'คัดลอก</button></div>' +
+      '<p class="hint">' + esc(m.name) + ' กดลิงก์ในข้อความ หรือเปิดแอปแล้วกด "ใส่รหัสเชิญ 6 หลัก" ก็ได้ ถ้าส่งผิดคน กดยกเลิกรหัสได้</p>' +
+      '<div class="btn-row"><button class="btn quiet" type="button" data-act="invite-cancel" data-id="' + m.id + '">ยกเลิกรหัสนี้</button></div>';
+    openSheet('รหัสเชิญ ' + m.name, b, function (el) {
+      $('#inv-copy', el).addEventListener('click', function () {
+        (navigator.clipboard ? navigator.clipboard.writeText(msg) : Promise.reject()).then(
+          function () { toast('คัดลอกแล้ว วางในแชตได้เลย'); },
+          function () { prompt('คัดลอกข้อความนี้', msg); });
+      });
+    });
+    quiet(load().then(function () { if (route().page === 'me') render(); }));
+  }
+
   function requestForm(uid) {
     var r = S.info.requests.find(function (x) { return x.user_id === uid; }), mine = me().id;
     if (!r) return;
@@ -662,7 +861,20 @@
         btn.setAttribute('aria-label', show ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน'); return;
       }
       case 'logout':
-        return busy(btn, async function () { closeSheet(); await S.api.signOut(); location.hash = ''; await load(); render(); });
+        if (!confirm('ออกจากระบบในเครื่องนี้? ครั้งหน้าต้องเข้าด้วยอีเมล หรือขอรหัสเชิญใหม่จากผู้ดูแล')) return;
+        return busy(btn, function () { return leave(); });
+      case 'go-code': return paintCode();
+      case 'go-email': return paintLogin();
+      case 'go-start': return paintStart();
+      case 'go-unlock': return S.lock.unlocked() && S.sess ? render() : paintUnlock();
+      case 'invite-here': {
+        var code = btn.dataset.code || '';
+        return busy(btn, async function () { await leave(); paintCode(code); });
+      }
+      case 'pin-change': return paintPinCreate({ change: true, name: me() && me().name });
+      case 'invite': return inviteSheet(id, btn);
+      case 'invite-cancel':
+        return busy(btn, async function () { await S.api.inviteCancel(id); closeSheet(); await load(); render(); toast('ยกเลิกรหัสเชิญแล้ว'); });
       case 'recheck': return busy(btn, async function () { await load(); render(); });
       case 'debt-new': return debtForm(null);
       case 'debt-edit': return debtForm(id);
@@ -713,6 +925,8 @@
   }
 
   document.addEventListener('click', function (e) {
+    var k = e.target.closest('.pad [data-k]');
+    if (k && S.pin) { S.pin.key(k.dataset.k); return; }
     var btn = e.target.closest('[data-act]');
     if (!btn) return;
     if (btn.tagName === 'A') return;
@@ -721,22 +935,52 @@
     quiet(Promise.resolve(act(btn)));
   });
   document.addEventListener('keydown', function (e) {
+    if (S.pin && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (/^[0-9]$/.test(e.key)) { e.preventDefault(); S.pin.key(e.key); return; }
+      if (e.key === 'Backspace') { e.preventDefault(); S.pin.key('B'); return; }
+    }
     if ((e.key === 'Enter' || e.key === ' ') && e.target.matches && e.target.matches('.line[data-act]')) { e.preventDefault(); act(e.target); }
   });
-  G.addEventListener('hashchange', function () { closeSheet(); render(); G.scrollTo(0, 0); });
+  function takeInvite() { // #invite=123456 — ลิงก์จากข้อความ LINE (อยู่หลัง # ไม่ถูกส่งไปที่เซิร์ฟเวอร์)
+    var m = location.hash.match(/^#invite=(\d{6})$/);
+    if (!m) return null;
+    history.replaceState(null, '', location.pathname + location.search);
+    return m[1];
+  }
+  G.addEventListener('hashchange', function () {
+    var code = takeInvite();
+    if (code) { closeSheet(); return S.lock.has() ? paintInviteSwitch(code) : paintCode(code); }
+    if (S.pin || !S.sess) return;
+    closeSheet(); render(); G.scrollTo(0, 0);
+  });
   G.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); S.install = e; if (route().page === 'me') render(); });
   // กลับมาที่แอป (สลับแอปบนมือถือ) — ดึงข้อมูลใหม่ เผื่ออีกฝ่ายเพิ่งจด
+  // ออกไปนานเกิน 3 นาที — ล็อก ต้องใส่รหัส 6 หลักใหม่ (เหมือนแอปธนาคาร)
+  var LOCK_AFTER = 3 * 60 * 1000;
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible' && S.sess && !sheet.open && Date.now() - (S.seen || 0) > 30000) { S.seen = Date.now(); reload(); }
+    if (document.visibilityState === 'hidden') { S.away = Date.now(); return; }
+    if (S.lock.unlocked() && S.away && Date.now() - S.away > LOCK_AFTER) {
+      S.away = 0; closeSheet(); S.lock.lock(); S.sess = null; S.info = null; S.debts = [];
+      return paintUnlock();
+    }
+    if (S.sess && !S.pin && !sheet.open && Date.now() - (S.seen || 0) > 30000) { S.seen = Date.now(); reload(); }
   });
 
   /* ── เริ่ม ──────────────────────────────────────────────────────────────── */
   (async function boot() {
     var cfg = G.FAMILY_CONFIG || {};
     var demo = /[?&]demo\b/.test(location.search) || !cfg.url || !cfg.anonKey;
+    S.demo = demo;
+    S.lock = G.FamLock(demo ? 'fam:demo:' : 'fam:');
+    var code = takeInvite();
     try {
-      S.api = demo ? G.FamData.demo() : await G.FamData.supa(cfg);
-      S.api.onSignedOut(function () { S.sess = null; S.info = null; S.debts = []; render(); });
+      S.api = demo ? G.FamData.demo() : await G.FamData.supa(cfg, S.lock.storage);
+      S.api.onSignedOut(function () { // ห้ามเรียก supabase ในตัวรับเหตุการณ์ — ทำต่อหลังจากนี้
+        if (S.leaving || !S.lock.unlocked()) return;
+        setTimeout(function () { leave('หลุดจากระบบ เข้าใหม่อีกครั้ง'); }, 0);
+      });
+      if (S.lock.has()) return code ? paintInviteSwitch(code) : paintUnlock();
+      if (code) return paintCode(code);
       await load();
       S.seen = Date.now();
     } catch (e) {
@@ -744,6 +988,8 @@
         '<button class="btn primary" onclick="location.reload()">ลองใหม่</button></section></main>';
       return;
     }
-    render();
+    // มีบัญชีค้างอยู่แต่ยังไม่ได้ตั้งรหัส (เช่น โหมดทดลอง) → ตั้งรหัสก่อน
+    if (S.sess) return paintPinCreate({ name: me() && me().name });
+    paintStart();
   })();
 })(window);
