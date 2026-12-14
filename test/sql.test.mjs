@@ -955,3 +955,161 @@ test('ขอความช่วยเหลือ: ถึงคนที่เ
   assert.equal(await one("select count(*)::int from public.help_calls where lat is not null"), 0);
   assert.equal(await one("select closed_how from public.help_calls order by at limit 1"), 'auto');
 });
+
+test('ถามก่อนโอน: ถึงคนที่เลือก / แจ้งเตือนไม่บอกเรื่อง / คำตอบขึ้นจอเจ้าของ / รูปเห็นเฉพาะคนในเรื่อง / คำลับเห็นเฉพาะคนที่เลือก / ปิดแล้วลบ', async () => {
+  const { as, q, one, err, ids, outbox } = await family();
+  const A = () => one('select public.fam_ask()');
+  const asks = async () => (await outbox()).filter(r => r.kind === 'ask');
+  const PIC = 'data:image/jpeg;base64,/9j/' + 'A'.repeat(400) + '==';
+  for (const w of ['gun', 'mom', 'sis']) { await as(w); await q('select public.fam_push_save($1)', [SUB(w)]); }
+
+  // คนนอก / ยังไม่อยู่ในบ้าน / แตะตารางตรง
+  await as('anon');
+  for (const f of ['fam_ask()', "fam_ask_send('{}')", 'fam_ask_word()', "fam_ask_cfg('{}')"]) assert.match(await err('select public.' + f), /permission denied/);
+  await as('out');
+  assert.equal(await A(), null);
+  assert.equal(await one('select public.fam_ask_word()'), null);
+  assert.match(await err('select public.fam_ask_send($1)', [{ kind: 'kin' }]), /ยังไม่ได้อยู่ในบ้าน/);
+  await as('mom');
+  for (const t of ['ask_calls', 'ask_photos', 'ask_replies', 'scam_cfg', 'scam_word_viewers']) assert.match(await err('select * from public.' + t), /permission denied/);
+  assert.match(await err('select private.ask_tell($1, null, $2)', [ids.mom, 'x']), /permission denied/);
+
+  // แม่เลือกให้เบียร์คนเดียว → ถามแล้วถึงเบียร์คนเดียว · ข้อความไม่บอกว่าเรื่องอะไร
+  await q('select public.fam_care_set($1)', [[ids.sis]]);
+  assert.match(await err('select public.fam_ask_send($1)', [{ kind: 'hack' }]), /เลือกก่อน/);
+  assert.match(await err('select public.fam_ask_send($1)', [{}]), /เลือกก่อน/);
+  let r = await one('select public.fam_ask_send($1)', [{ kind: 'official' }]);
+  assert.equal(r.sent, true); assert.equal(r.again, false); assert.deepEqual(r.to, [ids.sis]);
+  let ob = await asks();
+  assert.deepEqual(ob.map(x => [x.member_id, x.body, x.url]), [[ids.sis, 'แม่อยากถามอะไรด่วน เปิดแอปดูหน่อย', './#ask']]);
+  for (const x of ob) assert.doesNotMatch(x.body, /โอน|ตำรวจ|ธนาคาร|ลิงก์|เงิน/);
+  const callId = r.id;
+
+  // กดซ้ำภายใน 1 นาที = ไม่แจ้งซ้ำ · เกิน 1 นาที = "ยังรอคำตอบ" · เรื่องเปิดได้ทีละเรื่อง
+  r = await one('select public.fam_ask_send($1)', [{ kind: 'kin' }]);
+  assert.equal(r.sent, false); assert.equal(r.id, callId);
+  await as('owner'); await q("update public.ask_calls set pinged_at = now() - interval '2 minutes'");
+  await as('mom');
+  r = await one('select public.fam_ask_send($1)', [null]);
+  assert.equal(r.sent, true); assert.equal(r.again, true);
+  assert.match((await asks()).at(-1).body, /^แม่ยังรอคำตอบ/);
+  await as('owner');
+  assert.equal(await one('select count(*)::int from public.ask_calls'), 1);
+  assert.equal(await one('select kind from public.ask_calls'), 'official');
+
+  // เล่าเพิ่ม + รูปหน้าจอ (เจ้าของเท่านั้น · รูปแปลกไม่รับ)
+  await as('mom');
+  await q('select public.fam_ask_more($1, $2)', [callId, { note: '  เขาบอกเป็นตำรวจ ' + 'ก'.repeat(300) }]);
+  assert.match(await err('select public.fam_ask_more($1, $2)', [callId, { photo: 'data:image/png;base64,AAAA' }]), /รูปนี้ใช้ไม่ได้/);
+  assert.match(await err('select public.fam_ask_more($1, $2)', [callId, { photo: 'data:image/jpeg;base64,<script>' }]), /รูปนี้ใช้ไม่ได้/);
+  assert.match(await err('select public.fam_ask_more($1, $2)', [callId, { note: 5 }]), /ไม่ถูกต้อง/);
+  await q('select public.fam_ask_more($1, $2)', [callId, { photo: PIC }]);
+  let a = await A();
+  assert.equal(a.mine.id, callId); assert.equal(a.mine.kind, 'official'); assert.equal(a.mine.photo, true);
+  assert.equal(a.mine.note.length, 200); assert.match(a.mine.note, /^เขาบอกเป็นตำรวจ/);
+  assert.equal(a.mine.data, undefined);                          // รูปไม่มาพร้อมรายการ ต้องขอแยก
+  assert.equal(await one('select public.fam_ask_photo($1)', [callId]), PIC);
+  await as('sis');
+  assert.match(await err('select public.fam_ask_more($1, $2)', [callId, { note: 'แอบแก้' }]), /ไม่พบ/);
+
+  // เบียร์เห็นเรื่อง + รูป · กัน (ผู้ดูแล แต่ไม่ได้ถูกเลือก) ไม่เห็น ดูรูปไม่ได้ ตอบไม่ได้
+  a = await A();
+  assert.equal(a.calls.length, 1);
+  assert.equal(a.calls[0].member, ids.mom); assert.equal(a.calls[0].kind, 'official'); assert.equal(a.calls[0].photo, true);
+  assert.equal(await one('select public.fam_ask_photo($1)', [callId]), PIC);
+  await as('gun');
+  assert.deepEqual((await A()).calls, []);
+  assert.equal(await one('select public.fam_ask_photo($1)', [callId]), null);
+  assert.match(await err('select public.fam_ask_reply($1, $2)', [callId, 'wait']), /ไม่พบ/);
+  assert.match(await err('select public.fam_ask_close($1, $2)', [callId, 'ok']), /ไม่พบ/);
+
+  // เบียร์ตอบ "อย่าเพิ่งโอน" → แม่ได้แจ้งเตือนพร้อมคำตอบ · ตอบซ้ำแบบเดิม = ไม่แจ้ง · คำตอบขึ้นจอแม่
+  await as('sis');
+  assert.match(await err('select public.fam_ask_reply($1, $2)', [callId, 'ok']), /ไม่ถูกต้อง/);
+  const b1 = (await asks()).length;
+  await as('sis');
+  await q('select public.fam_ask_reply($1, $2)', [callId, 'wait']);
+  await q('select public.fam_ask_reply($1, $2)', [callId, 'wait']);
+  ob = (await asks()).slice(b1);
+  assert.deepEqual(ob.map(x => [x.member_id, x.body]), [[ids.mom, 'เบียร์บอกว่า อย่าเพิ่งโอน รอก่อน']]);
+  await as('mom');
+  a = await A();
+  assert.deepEqual(a.mine.replies.map(x => [x.id, x.kind]), [[ids.sis, 'wait']]);
+
+  // ปิด: เบียร์ปิด "กดผิด" ไม่ได้ · แม่ปิด "เรียบร้อย" → ลบรูป + ข้อความ · เบียร์ได้แจ้งเตือน · ปิดแล้วทำอะไรต่อไม่ได้
+  await as('sis');
+  assert.match(await err('select public.fam_ask_close($1, $2)', [callId, 'mistake']), /ไม่ถูกต้อง/);
+  const b2 = (await asks()).length;
+  await as('mom');
+  await q('select public.fam_ask_close($1, $2)', [callId, 'ok']);
+  ob = (await asks()).slice(b2);
+  assert.deepEqual(ob.map(x => [x.member_id, x.body]), [[ids.sis, 'แม่บอกว่าเรียบร้อยแล้ว ไม่ต้องห่วง']]);
+  assert.equal((await A()).mine, null);
+  await as('owner');
+  assert.equal(await one('select count(*)::int from public.ask_photos'), 0);
+  assert.equal(await one('select note from public.ask_calls'), '');
+  await as('sis');
+  assert.deepEqual((await A()).calls, []);
+  assert.equal(await one('select public.fam_ask_photo($1)', [callId]), null);
+  assert.match(await err('select public.fam_ask_reply($1, $2)', [callId, 'call']), /ปิดไปแล้ว/);
+
+  // ไม่เลือกใคร = ทุกคนที่มีบัญชี · กันตอบ "เดี๋ยวโทรหา" → แม่ได้คำตอบ เบียร์ได้แค่ "รับเรื่องแล้ว" · แม่ยกเลิกกดผิด
+  await as('mom');
+  await q('select public.fam_care_set($1)', [[]]);
+  r = await one('select public.fam_ask_send($1)', [{ kind: 'link' }]);
+  assert.deepEqual(new Set(r.to), new Set([ids.gun, ids.sis]));
+  await as('gun');
+  const b3 = (await asks()).length;
+  await as('gun');
+  await q('select public.fam_ask_reply($1, $2)', [r.id, 'call']);
+  ob = (await asks()).slice(b3);
+  assert.equal(ob.find(x => x.member_id === ids.mom).body, 'กันจะโทรหาเดี๋ยวนี้ รอรับสายนะ');
+  assert.equal(ob.find(x => x.member_id === ids.sis).body, 'กันรับเรื่องของแม่แล้ว');
+  await as('mom');
+  await q('select public.fam_ask_close($1, $2)', [r.id, 'mistake']);
+  assert.match((await asks()).at(-1).body, /^แม่ยกเลิกแล้ว กดผิด/);
+
+  // คำลับ: ผู้ดูแลตั้ง + เลือกแม่ → แม่เห็น เบียร์ไม่เห็น (รู้แค่ว่ามี) · คนอื่นตั้งไม่ได้ · ข้อมูลแปลกไม่รับ
+  await as('sis');
+  assert.match(await err('select public.fam_ask_cfg($1)', [{ word: 'แอบตั้ง' }]), /เฉพาะผู้ดูแล/);
+  assert.deepEqual((await A()).word, { set: false, see: false });
+  await as('gun');
+  assert.match(await err('select public.fam_ask_cfg($1)', [{ word: 'ก' }]), /2–40/);
+  assert.match(await err('select public.fam_ask_cfg($1)', [{ viewers: [U.out] }]), /เฉพาะคนในบ้าน/);
+  assert.match(await err('select public.fam_ask_cfg($1)', [{ tips: [1, 2] }]), /ไม่ถูกต้อง/);
+  assert.match(await err('select public.fam_ask_cfg($1)', [{ tips: Array(9).fill('ระวัง') }]), /ไม่เกิน 8/);
+  await q('select public.fam_ask_cfg($1)', [{ word: '  ข้าวเหนียว   มะม่วง ', viewers: [ids.mom], tips: ['ตำรวจไม่โทรสั่งให้โอน', '  ', 'ไม่กดลิงก์'] }]);
+  a = await A();
+  assert.deepEqual(a.word, { set: true, see: true });
+  assert.deepEqual(a.viewers, [ids.mom]);
+  assert.equal(await one('select public.fam_ask_word()'), 'ข้าวเหนียว มะม่วง');
+  await as('mom');
+  a = await A();
+  assert.deepEqual(a.word, { set: true, see: true });
+  assert.equal(a.viewers, null);                                  // รายชื่อคนเห็นคำลับ เห็นเฉพาะผู้ดูแล
+  assert.deepEqual(a.tips, ['ตำรวจไม่โทรสั่งให้โอน', 'ไม่กดลิงก์']);
+  assert.equal(await one('select public.fam_ask_word()'), 'ข้าวเหนียว มะม่วง');
+  await as('sis');
+  a = await A();
+  assert.deepEqual(a.word, { set: true, see: false });
+  assert.deepEqual(a.tips, ['ตำรวจไม่โทรสั่งให้โอน', 'ไม่กดลิงก์']);   // มุกทุกคนเห็น
+  assert.equal(await one('select public.fam_ask_word()'), null);
+  await as('gun');
+  await q('select public.fam_ask_cfg($1)', [{ tips: null, word: null }]);
+  a = await A();
+  assert.equal(a.tips, null); assert.deepEqual(a.word, { set: false, see: true });
+
+  // ค้างเกิน 24 ชม. = ปิดเอง + ลบรูป/ข้อความ · เกิน 90 วันลบทิ้ง
+  await as('mom');
+  r = await one('select public.fam_ask_send($1)', [{ kind: 'app' }]);
+  await q('select public.fam_ask_more($1, $2)', [r.id, { note: 'ให้ลงแอป', photo: PIC }]);
+  await as('owner');
+  await q("update public.ask_calls set at = now() - interval '25 hours' where closed_at is null");
+  await q('select private.housekeeping()');
+  assert.equal(await one('select count(*)::int from public.ask_calls where closed_at is null'), 0);
+  assert.equal(await one('select count(*)::int from public.ask_photos'), 0);
+  assert.equal(await one("select closed_how || '|' || note from public.ask_calls where id = $1", [r.id]), 'auto|');
+  await q("update public.ask_calls set at = now() - interval '91 days'");
+  await q('select private.housekeeping()');
+  assert.equal(await one('select count(*)::int from public.ask_calls'), 0);
+});

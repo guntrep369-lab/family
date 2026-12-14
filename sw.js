@@ -16,9 +16,9 @@ self.addEventListener('push', function (e) {
     icon: 'icons/icon-192.png',
     badge: 'icons/badge-96.png',
     lang: 'th',
-    // ขอความช่วยเหลือ (C28): ค้างบนจอจนกว่าจะแตะ + สั่นแรง
-    requireInteraction: d.kind === 'help',
-    vibrate: d.kind === 'help' ? [400, 150, 400, 150, 400] : undefined,
+    // ขอความช่วยเหลือ (C28) / ถามก่อนโอน (C26): ค้างบนจอจนกว่าจะแตะ + สั่น
+    requireInteraction: d.kind === 'help' || d.kind === 'ask',
+    vibrate: d.kind === 'help' ? [400, 150, 400, 150, 400] : d.kind === 'ask' ? [300, 120, 300] : undefined,
     data: { url: url },
   }));
 });

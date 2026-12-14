@@ -63,6 +63,7 @@
     qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2.5v2.5H14zM17.5 17.5H20V20h-2.5zM14 19v1M20 14v1.5"/>',
     ask: '<path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9.2 9.2 0 0 0 0 13M18.5 5.5a9.2 9.2 0 0 1 0 13"/><circle cx="12" cy="12" r="1.8"/>',
     phone: '<path d="M6.5 3.5h3l1.8 4.6-2.3 1.5a11.5 11.5 0 0 0 5.4 5.4l1.5-2.3 4.6 1.8v3a2 2 0 0 1-2.2 2A16.5 16.5 0 0 1 4.5 5.7a2 2 0 0 1 2-2.2z"/>',
+    hand: '<path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V11M11 10.5v-7a1.5 1.5 0 0 1 3 0v7M14 10.5V5a1.5 1.5 0 0 1 3 0v8"/><path d="M17 9.5a1.5 1.5 0 0 1 3 0V15a7 7 0 0 1-7 7h-1a7 7 0 0 1-5.7-3L3.6 15.2a1.6 1.6 0 0 1 2.5-2L8 15"/>',
     mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>',
   };
   function icon(n, cls) {
@@ -164,6 +165,7 @@
       on ? S.api.payList().catch(function () { return null; }) : null,
       on ? S.api.morning().catch(function () { return null; }) : null,
       on ? S.api.help().catch(function () { return null; }) : null,
+      on ? S.api.ask().catch(function () { return null; }) : null,
     ]);
     S.debts = r[0];
     S.loc = r[1] ? { me: r[1][0], list: r[1][1] } : null;
@@ -172,6 +174,7 @@
     S.pay = r[4];
     S.morning = r[5];
     S.help = r[6];
+    S.ask = r[7];
     if (r[3] && r[3].endpoint && !S.pushSynced) { S.pushSynced = true; quiet(pushRemember(r[3])); }
   }
   async function reload() {
@@ -186,6 +189,7 @@
     if (h === 'debts' || h === 'me' || h === 'loc') return { tab: h, page: h };
     if (h === 'morning') return { tab: 'home', page: 'morning' };
     if (h === 'help') return { tab: 'home', page: 'help' };
+    if (h === 'ask') return { tab: 'home', page: 'ask' };
     return { tab: 'home', page: 'home' };
   }
 
@@ -203,8 +207,11 @@
     else if (r.page === 'loc') html = pageLoc();
     else if (r.page === 'morning') html = pageMorning();
     else if (r.page === 'help') html = pageHelp();
+    else if (r.page === 'ask') html = pageAsk();
     else html = pageHome();
-    var badge = todos().filter(function (x) { return x.t === 'ok'; }).length + helpCalls().length, asks = pings().length;
+    if (r.page !== 'ask') S.askWord = null;                                          // คำลับโชว์เฉพาะตอนอยู่หน้านี้
+    var urgent = helpCalls().length + askCalls().length;
+    var badge = todos().filter(function (x) { return x.t === 'ok'; }).length + urgent, asks = pings().length;
     app.innerHTML =
       '<div class="shell">' +
       (S.api.demo ? '<div class="demo-bar">โหมดทดลอง ข้อมูลอยู่ในเครื่องนี้เท่านั้น</div>' : '') +
@@ -214,7 +221,7 @@
         var on = r.tab === t[0];
         var dot = t[0] === 'home' ? badge : t[0] === 'loc' ? asks : 0;
         return '<a class="tab' + (on ? ' on' : '') + '" href="#' + t[0] + '"' + (on ? ' aria-current="page"' : '') +
-          ' aria-label="' + t[1] + (dot ? (t[0] === 'loc' ? ' (มีคนขอตำแหน่ง ' : (helpCalls().length ? ' (มีคนขอความช่วยเหลือ ' : ' (รอยืนยัน ')) + dot + ')' : '') + '">' +
+          ' aria-label="' + t[1] + (dot ? (t[0] === 'loc' ? ' (มีคนขอตำแหน่ง ' : (helpCalls().length ? ' (มีคนขอความช่วยเหลือ ' : askCalls().length ? ' (มีคนอยากถามด่วน ' : ' (รอยืนยัน ')) + dot + ')' : '') + '">' +
           icon(t[2]) + '<span>' + t[1] + '</span>' +
           (dot ? '<span class="dot" aria-hidden="true">' + dot + '</span>' : '') + '</a>';
       }).join('') +
@@ -249,7 +256,7 @@
     await pushForget();
     try { await S.api.signOut(); } finally { S.leaving = false; }
     S.lock.wipe(); localStorage.removeItem(whoKey()); localStorage.removeItem(geoKey());
-    S.sess = null; S.info = null; S.debts = []; S.loc = null; S.geo = {}; S.push = null; S.pushDev = false; S.pushSynced = false; S.pay = null; S.morning = null; S.help = null;
+    S.sess = null; S.info = null; S.debts = []; S.loc = null; S.geo = {}; S.push = null; S.pushDev = false; S.pushSynced = false; S.pay = null; S.morning = null; S.help = null; S.ask = null; S.askWord = null;
     geoSync(); pollSync();
     if (S.map) { S.map.remove(); S.map = null; S.mapEl = null; }
     if (location.hash) history.replaceState(null, '', location.pathname + location.search);
@@ -500,6 +507,7 @@
     { id: 'debt', name: 'สมุดหนี้', art: 'art/mod-debt.webp', href: '#debts', line: debtLine },
     { id: 'loc', name: 'ตำแหน่ง', art: 'art/mod-location.webp', href: '#loc', line: locSummary },
     { id: 'help', name: 'ขอความช่วยเหลือ', art: 'art/mod-help.svg', href: '#help', line: helpLine, simple: false },   // หน้าแรกแบบง่ายมีปุ่มแดงแทน
+    { id: 'ask', name: 'ถามก่อนโอน', art: 'art/mod-scam.svg', href: '#ask', line: askLine, simple: false },            // หน้าแรกแบบง่ายมีปุ่มใหญ่แทน
   ];
   function mods() { var m = me(); return MODS.filter(function (x) { return !x.on || x.on(m); }); }
   function modLink(x, big) {
@@ -565,18 +573,23 @@
   function pageHome() {
     var m = me();
     if (m.simple_home) return pageSimple();
-    return helloHtml(m) + helpAlerts() + helpMineBar() + todoSection(false) +
+    return helloHtml(m) + helpAlerts() + askAlerts() + helpMineBar() + askMineBar() + todoSection(false) +
       '<section class="page"><div class="page-head"><h2>ในบ้าน</h2></div>' + mods().map(function (x) { return modLink(x, false); }).join('') + '</section>';
   }
 
   /* หน้าแรกแบบง่าย (สำหรับผู้ใหญ่ในบ้าน) — ต้องทำ · โมดูลปุ่มใหญ่ · โทรหา */
   function pageSimple() {
     var m = me();
-    return '<div class="simple">' + helloHtml(m) + helpAlerts() + helpMineBar() + morningHero() + todoSection(true) +
+    return '<div class="simple">' + helloHtml(m) + helpAlerts() + askAlerts() + helpMineBar() + askMineBar() + morningHero() + todoSection(true) +
       '<section class="page">' + mods().filter(function (x) { return x.simple !== false; }).map(function (x) { return modLink(x, true); }).join('') + '</section>' +
-      (S.help && !S.help.mine ? '<section class="page">' + sosBtn() + '</section>' : '') +
+      urgentBtns() +
       callSection() +
       '<p class="simple-foot"><a class="btn quiet" href="#me">ตั้งค่าหน้าตาแอป</a></p></div>';
+  }
+  // ปุ่มใหญ่ 2 ปุ่ม: มีคนขอให้โอนเงิน (C26) · ขอความช่วยเหลือ (C28) — ซ่อนปุ่มที่มีเรื่องค้างอยู่ (แถบด้านบนพาไปแทน)
+  function urgentBtns() {
+    var a = S.ask && !S.ask.mine ? askBtn() : '', b = S.help && !S.help.mine ? sosBtn() : '';
+    return a || b ? '<section class="page urgent">' + a + b + '</section>' : '';
   }
   function callSection() {
     var mine = me().id, ppl = members().filter(function (x) { return x.id !== mine && x.active && x.phone; });
@@ -722,7 +735,7 @@
       '<fieldset class="checks"><legend>ให้ใครรู้ว่าคุณส่งแล้ว</legend>' + (ppl.length ? ppl.map(function (x) {
         return '<label class="check"><input type="checkbox" name="w" value="' + esc(x.id) + '"' + (sel.indexOf(x.id) >= 0 ? ' checked' : '') + '><span>' + esc(x.name) + '</span></label>';
       }).join('') : '<p class="muted small">ยังไม่มีคนในบ้านที่มีบัญชี ชวนลูก ๆ เข้าแอปก่อน</p>') + '</fieldset>' +
-      '<p class="hint">รายชื่อนี้ใช้กับปุ่ม "ขอความช่วยเหลือ" ด้วย</p>' +
+      '<p class="hint">รายชื่อนี้ใช้กับปุ่ม "ขอความช่วยเหลือ" และ "ถามก่อนโอน" ด้วย</p>' +
       '<label class="field"><span>เตือนฉันถ้ายังไม่ส่งภายใน</span><select class="input" name="remind">' +
       rem.map(function (v) { return opt(v, mm.remind_at); }).join('') + '</select></label>' +
       '<label class="field"><span>บอกคนที่เลือก ถ้ายังเงียบถึง</span><select class="input" name="alert">' + opt('', mm.alert_at || '', 'ไม่ต้องบอก') +
@@ -836,9 +849,9 @@
   }
   function careSection() {
     var mine = me().id, ppl = members().filter(function (x) { return x.id !== mine && x.active && x.linked; });
-    var sel = S.help.chosen ? S.help.to : [];
+    var H = S.help || S.ask, sel = H && H.chosen ? H.to : [];
     return '<section class="page"><details class="m-details"><summary><h2>คนที่จะได้รับ</h2>' + icon('chev', 'chev') + '</summary>' +
-      '<form id="care-form" class="m-set" novalidate><fieldset class="checks"><legend>บอกใครเมื่อกดขอความช่วยเหลือ</legend>' +
+      '<form id="care-form" class="m-set" novalidate><fieldset class="checks"><legend>บอกใครเมื่อขอความช่วยเหลือ หรือถามก่อนโอน</legend>' +
       (ppl.length ? ppl.map(function (x) {
         return '<label class="check"><input type="checkbox" name="w" value="' + esc(x.id) + '"' + (sel.indexOf(x.id) >= 0 ? ' checked' : '') + '><span>' + esc(x.name) + '</span></label>';
       }).join('') : '<p class="muted small">ยังไม่มีคนในบ้านที่มีบัญชี</p>') + '</fieldset>' +
@@ -874,6 +887,200 @@
       quiet(S.api.helpLoc({ lat: p.coords.latitude, lng: p.coords.longitude, acc: Math.round(p.coords.accuracy) })
         .then(function () { S.helpLoc = 'ok'; return helpLoad(); }).then(render, function (e) { S.helpLoc = 'fail'; render(); throw e; }));
     }, function (e) { S.helpLoc = e && e.code === 1 ? 'denied' : 'fail'; render(); }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 });
+  }
+
+  /* ── ถามก่อนโอน (C26) ─────────────────────────────────────────────────────
+   * มีคนขอให้โอนเงิน → แตะปุ่มบนหน้าแรก → แตะว่าแบบไหน = ถามคนที่เลือกไว้ทันที (2 แตะ · ผู้รับชุดเดียวกับขอความช่วยเหลือ)
+   * คนที่ได้รับตอบ "อย่าเพิ่งโอน รอก่อน" / "เดี๋ยวโทรหา" → ขึ้นจอเจ้าของตัวใหญ่ · แนบรูปหน้าจอ + เล่าเพิ่มได้ (ปิดเรื่องแล้วลบ)
+   * คำลับครอบครัว (ผู้ดูแลตั้ง เลือกคนเห็น · ต้องแตะก่อนถึงโชว์) + มุกที่เจอบ่อย · แอปไม่ฟังสาย ไม่อ่านแชต ไม่ตรวจเลขบัญชี */
+  var ASK_KINDS = {
+    official: { e: '👮', t: 'โทรมาอ้างเป็นตำรวจ ธนาคาร หรือหน่วยงาน' },
+    kin: { e: '👦', t: 'อ้างเป็นลูกหลาน หรือคนรู้จัก' },
+    link: { e: '🔗', t: 'ส่งลิงก์มาให้กด' },
+    app: { e: '📱', t: 'ให้ลงแอป' },
+    other: { e: '💬', t: 'อย่างอื่น เช่น ขายของ ชวนลงทุน ได้รางวัล' },
+  };
+  var ASK_REPLY = { wait: 'อย่าเพิ่งโอน รอก่อน', call: 'เดี๋ยวโทรหา' };
+  var TIPS = [
+    'ตำรวจ ศาล ธนาคาร ไม่โทรมาสั่งให้โอนเงิน ใครโทรมาแบบนี้ วางสายได้เลย',
+    'ธนาคารไม่ส่งลิงก์ทาง SMS หรือ LINE ให้กด อย่ากดลิงก์จากคนที่ไม่รู้จัก',
+    'ไม่ลงแอปตามที่คนแปลกหน้าบอก แอปแบบนี้แอบคุมมือถือแล้วดูดเงินได้',
+    'ลูกหลานโทรมาจากเบอร์ใหม่ ขอเงินด่วน ให้ถามคำลับ หรือวางแล้วโทรกลับเบอร์เดิมที่รู้จัก',
+    'ใครเร่งให้โอนเดี๋ยวนี้ หรือห้ามบอกใคร คือมิจฉาชีพ ถามคนในบ้านก่อนทุกครั้ง',
+  ];
+  function askCalls() { return (S.ask && S.ask.calls) || []; }
+  async function askLoad() { S.ask = await S.api.ask(); }
+  function askKind(k) { return ASK_KINDS[k] || ASK_KINDS.other; }
+  function askLine() {
+    if (!S.ask) return 'มีคนขอให้โอนเงิน ถามคนในบ้านก่อน';
+    if (S.ask.mine) return 'ถามแล้ว ' + hm(S.ask.mine.at) + ' · ' + (S.ask.mine.replies.length ? 'มีคนตอบแล้ว' : 'รอคนตอบ');
+    if (askCalls().length) return 'มีคนอยากถามด่วน';
+    return S.ask.to.length ? 'มีคนขอให้โอนเงิน กดถาม ' + esc(names(S.ask.to)) + ' ก่อน' : 'ยังไม่มีคนในบ้านที่มีบัญชี';
+  }
+  // ปุ่มใหญ่บนหน้าแรกแบบง่าย (แตะที่ 1 ของ 2)
+  function askBtn() {
+    var to = S.ask ? S.ask.to : [];
+    return '<a class="ask-btn" href="#ask"><b>' + icon('hand') + 'มีคนขอให้โอนเงิน</b><small>' +
+      (to.length ? 'กดถาม ' + esc(names(to)) + ' ก่อนโอน' : 'กดดูวิธีรับมือก่อนโอน') + '</small></a>';
+  }
+  function askRepText(list) {
+    return (list || []).map(function (r) { return '<b>' + esc(member(r.id).name) + '</b> ' + ASK_REPLY[r.kind] + ' ' + hm(r.at); }).join('<br>');
+  }
+  // แถบบนสุดของหน้าบ้าน (และหน้าถามก่อนโอน) เมื่อมีคนในบ้านถามเรา
+  function askAlerts() {
+    var mine = me().id;
+    return askCalls().map(function (c) {
+      var m = member(c.member), n = esc(m.name), k = askKind(c.kind), my = (c.replies || []).find(function (r) { return r.id === mine; });
+      var rb = function (x) {
+        var on = !!(my && my.kind === x);
+        return '<button class="btn' + (x === 'wait' ? ' stop' : '') + (on ? ' on' : '') + '" data-act="ask-reply" data-id="' + esc(c.id) + '" data-k="' + x + '" aria-pressed="' + on + '">' +
+          icon(x === 'wait' ? 'hand' : 'phone') + ASK_REPLY[x] + '</button>';
+      };
+      return '<section class="ask-alert" role="alert"><div class="aa-head">' + icon('hand') + '<div><b>' + n + 'อยากถามด่วน</b>' +
+        '<small>มีคนขอให้โอนเงิน · ' + hm(c.at) + ' · ' + ago(c.at) + '</small></div></div>' +
+        '<p class="aa-kind"><span aria-hidden="true">' + k.e + '</span> ' + k.t + '</p>' +
+        (c.note ? '<p class="aa-note">' + esc(c.note) + '</p>' : '') +
+        (c.photo ? '<p><button class="btn small" data-act="ask-photo" data-id="' + esc(c.id) + '">' + icon('camera') + 'ดูรูปหน้าจอ</button></p>' : '') +
+        '<p class="ha-rep">' + (c.replies.length ? askRepText(c.replies) : 'ยังไม่มีใครตอบ') + '</p>' +
+        '<div class="aa-acts">' + rb('wait') + rb('call') +
+        (m.phone ? '<a class="btn primary" href="tel:' + esc(m.phone) + '">' + icon('phone') + 'โทรหา' + n + '</a>' : '') +
+        '<button class="btn small quiet" data-act="ask-close" data-id="' + esc(c.id) + '" data-how="ok">เรียบร้อยแล้ว</button></div>' +
+        '<p class="muted small aa-tip">ถาม' + n + 'ว่าใครโทรมา ให้โอนไปไหน ถ้าโอนไปแล้ว โทร 1441 กับธนาคารทันที</p></section>';
+    }).join('');
+  }
+  // คำตอบตัวใหญ่บนจอเจ้าของ: อย่าเพิ่งโอน > จะโทรหา > รอคำตอบ
+  function askAnswer(x) {
+    var by = function (k) { return x.replies.filter(function (r) { return r.kind === k; }).map(function (r) { return r.id; }); };
+    var w = by('wait'), c = by('call');
+    if (w.length) {
+      return '<span class="ask-ans stop">' + icon('hand') + '<span><b>อย่าเพิ่งโอน</b><small>รอ' + esc(names(w)) + 'ก่อน' +
+        (c.length ? ' · ' + esc(names(c)) + 'จะโทรหา' : '') + '</small></span></span>';
+    }
+    if (c.length) return '<span class="ask-ans call">' + icon('phone') + '<span><b>' + esc(names(c)) + 'จะโทรหา</b><small>รอรับสาย ระหว่างนี้<span class="nw">อย่าเพิ่งโอน</span></small></span></span>';
+    return '<span class="ask-ans wait">' + icon('hand') + '<span><b>รอคำตอบอยู่</b><small>ถามแล้ว ระหว่างนี้<span class="nw">อย่าเพิ่งโอน</span> วางสายได้ <span class="nw">ไม่เสียมารยาท</span></small></span></span>';
+  }
+  function askMineBar() {
+    var x = S.ask && S.ask.mine;
+    if (!x || route().page === 'ask') return '';
+    return '<a class="ask-bar" href="#ask">' + askAnswer(x) + icon('chev', 'chev') + '</a>';
+  }
+  function pageAsk() {
+    var h = '<div class="page-head"><h1>ถามก่อนโอน</h1></div>', A = S.ask;
+    if (!A) {
+      return h + '<section class="page empty"><h2>เปิดไม่ได้</h2><p>ต่อเน็ตไม่ได้ หรือระบบยังไม่พร้อม · อย่าเพิ่งโอน โทรหาคนในบ้านก่อน</p>' +
+        '<button class="btn primary" data-act="ask-refresh">ลองใหม่</button></section>' + ask1441();
+    }
+    h += askAlerts();
+    var x = A.mine;
+    if (x) {
+      var k = askKind(x.kind);
+      h += '<section class="page ask-mine" role="status"><div class="ask-ans-wrap">' + askAnswer(x) + '</div>' +
+        (x.replies.length ? '<p class="help-reps">' + askRepText(x.replies) + '</p>' : '') +
+        '<p class="muted small">' + hm(x.at) + ' · <span aria-hidden="true">' + k.e + '</span> ' + k.t + '<br>' +
+        (x.to.length ? 'ถาม' + esc(names(x.to)) + 'แล้ว' : 'ยังไม่มีใครในบ้านที่มีบัญชี โทรหาคนในบ้านแทน') + '</p>' +
+        '<div class="ask-more">' +
+        (S.askUp ? '<p class="muted">กำลังส่งรูป…</p>'
+          : x.photo ? '<p>' + icon('check') + ' ส่งรูปหน้าจอแล้ว</p><div class="btn-row photo-acts"><button class="btn small" data-act="ask-photo" data-id="' + esc(x.id) + '">ดูรูป</button>' +
+            '<button class="btn small" data-act="ask-pick">เปลี่ยนรูป</button><button class="btn small quiet danger" data-act="ask-photo-drop" data-id="' + esc(x.id) + '">เอารูปออก</button></div>'
+          : '<button class="btn wide" data-act="ask-pick">' + icon('camera') + 'ส่งรูปหน้าจอให้ดู</button><p class="muted small">เช่น แชต ลิงก์ หรือเลขบัญชีที่เขาให้โอน</p>') +
+        '<input type="file" accept="image/*" id="ask-file" class="visually-hidden" tabindex="-1">' +
+        (x.note ? '<p class="aa-note">' + esc(x.note) + '</p>' : '') +
+        '<button class="btn wide" data-act="ask-note" data-id="' + esc(x.id) + '">' + icon('pen') + (x.note ? 'แก้ที่เล่า' : 'เล่าเพิ่ม (พิมพ์หรือพูด)') + '</button></div>' +
+        '<div class="btn-row"><button class="btn primary" data-act="ask-close" data-id="' + esc(x.id) + '" data-how="ok">เรียบร้อยแล้ว</button>' +
+        '<button class="btn" data-act="ask-again">เตือนซ้ำ</button></div>' +
+        '<div class="btn-row" style="margin-top:8px"><button class="btn quiet danger" data-act="ask-close" data-id="' + esc(x.id) + '" data-how="mistake">ยกเลิก กดผิด</button></div></section>';
+    } else {
+      h += '<section class="page"><h2 class="ask-q">ใครขอให้โอนเงิน แบบไหน</h2><div class="kinds">' + Object.keys(ASK_KINDS).map(function (key) {
+        return '<button class="kind" data-act="ask-send" data-id="' + key + '"><span class="emo" aria-hidden="true">' + ASK_KINDS[key].e + '</span>' + ASK_KINDS[key].t + '</button>';
+      }).join('') + '</div><p class="muted small">' +
+        (A.to.length ? 'แตะแล้วถาม <b>' + esc(names(A.to)) + '</b> ทันที · ยังไม่ต้องโอนอะไร วางสายก่อนได้' : 'ยังไม่มีคนในบ้านที่มีบัญชี แตะแล้วจะไม่มีใครได้รับ โทรหาคนในบ้านแทน') + '</p></section>';
+    }
+    h += wordSection() + tipsSection() + ask1441() + careSection() + askCfgSection();
+    h += '<p class="muted small help-note">แอปไม่ฟังสาย ไม่อ่านแชต ไม่ตรวจเลขบัญชี · คนที่ได้รับเห็นรูปกับที่เล่าจนกว่าจะปิดเรื่อง (ไม่เกิน 24 ชม.) แล้วลบทันที · แจ้งเตือนบอกแค่ว่าอยากถามด่วน</p>';
+    return h;
+  }
+  function wordSection() {
+    var W = S.ask.word, admin = me().role === 'admin';
+    if (!W.see) return W.set ? '<section class="page"><div class="page-head"><h2>คำลับครอบครัว</h2></div><p class="muted">บ้านเรามีคำลับแล้ว ถามผู้ดูแลถ้ายังไม่รู้</p></section>' : '';
+    var body = !W.set ? '<p class="muted">ยังไม่ได้ตั้งคำลับ' + (admin ? ' ตั้งได้ที่ "ตั้งคำลับและมุก" ด้านล่าง' : ' บอกผู้ดูแลให้ตั้ง') + '</p>'
+      : S.askWord ? '<p class="word-big">' + esc(S.askWord) + '</p><div class="btn-row"><button class="btn quiet" data-act="ask-word-hide">ซ่อน</button></div>'
+      : '<button class="btn wide" data-act="ask-word">' + icon('key') + 'แตะเพื่อดูคำลับ</button>';
+    return '<section class="page word"><div class="page-head"><h2>คำลับครอบครัว</h2></div>' +
+      '<p>ใครโทรมาบอกว่าเป็นลูกหลาน แล้วขอเงิน ให้ถามคำลับ ตอบไม่ได้ = ไม่ใช่คนในบ้าน วางสายได้เลย</p>' + body + '</section>';
+  }
+  function tipsSection() {
+    var t = S.ask.tips && S.ask.tips.length ? S.ask.tips : TIPS;
+    return '<section class="page"><div class="page-head"><h2>มุกที่เจอบ่อย</h2></div><ul class="tips">' +
+      t.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></section>';
+  }
+  function ask1441() {
+    return '<section class="page"><div class="calls"><a class="call c1441" href="tel:1441">' + icon('phone') +
+      '<span>โทร 1441<small>โอนไปแล้ว หรือคิดว่าโดนหลอก แจ้งอายัดบัญชีคนร้าย 24 ชม.</small></span></a></div>' +
+      '<p class="muted small" style="margin-top:8px">แล้วโทรธนาคารของคุณทันที เบอร์อยู่หลังบัตร ATM หรือในแอปธนาคาร</p></section>';
+  }
+  // ผู้ดูแล: คำลับ + ใครเห็น + มุก
+  function askCfgSection() {
+    if (me().role !== 'admin') return '';
+    var A = S.ask, mine = me().id, ppl = members().filter(function (x) { return x.id !== mine && x.active && x.linked; });
+    var sel = !A.word.set && !(A.viewers || []).length ? ppl.map(function (x) { return x.id; }) : (A.viewers || []);   // ครั้งแรก: ติ๊กทุกคนไว้ให้
+    var tips = (A.tips && A.tips.length ? A.tips : TIPS).join('\n');
+    return '<section class="page"><details class="m-details"><summary><h2>ตั้งคำลับและมุก</h2>' + icon('chev', 'chev') + '</summary>' +
+      '<form id="ask-cfg-form" class="m-set" novalidate>' +
+      '<label class="field"><span>' + (A.word.set ? 'เปลี่ยนคำลับ (เว้นว่าง = ใช้คำเดิม)' : 'คำลับครอบครัว') + '</span>' +
+      '<input class="input" name="word" maxlength="40" autocomplete="off" spellcheck="false" placeholder="เช่น ข้าวเหนียวมะม่วง"></label>' +
+      '<p class="hint">ใช้คำที่คนนอกเดาไม่ได้ ไม่ใช่วันเกิด ชื่อเล่น ชื่อสัตว์เลี้ยง หรือคำที่เคยโพสต์ในเฟซบุ๊ก บอกกันต่อหน้าหรือทางโทรศัพท์ ไม่พิมพ์ในกลุ่ม LINE</p>' +
+      '<fieldset class="checks"><legend>ใครเห็นคำลับในแอป (ผู้ดูแลเห็นเสมอ)</legend>' + (ppl.length ? ppl.map(function (x) {
+        return '<label class="check"><input type="checkbox" name="v" value="' + esc(x.id) + '"' + (sel.indexOf(x.id) >= 0 ? ' checked' : '') + '><span>' + esc(x.name) + '</span></label>';
+      }).join('') : '<p class="muted small">ยังไม่มีคนในบ้านที่มีบัญชี</p>') + '</fieldset>' +
+      '<label class="field"><span>มุกที่เจอบ่อย (บรรทัดละข้อ ไม่เกิน 8 ข้อ)</span><textarea class="input" name="tips" rows="8" maxlength="1300">' + esc(tips) + '</textarea></label>' +
+      '<p class="hint">ทุกคนในบ้านเห็นมุก · ลบหมด = กลับเป็นข้อความตั้งต้น</p>' +
+      '<p class="err" role="alert"></p><div class="btn-row"><button class="btn primary" type="submit">บันทึก</button>' +
+      (A.word.set ? '<button class="btn quiet danger" type="button" data-act="ask-word-clear">ลบคำลับ</button>' : '') + '</div></form></details></section>';
+  }
+  async function askGo(btn, kind) {
+    return busy(btn, async function () {
+      var r = await S.api.askSend(kind ? { kind: kind } : {});
+      await askLoad();
+      if (location.hash !== '#ask') location.hash = '#ask'; else render();
+      toast(!r.to.length ? 'ยังไม่มีใครในบ้านที่มีบัญชี อย่าเพิ่งโอน โทรหาคนในบ้านก่อน'
+        : !r.sent ? 'เพิ่งถามไปเมื่อสักครู่ รอคนตอบก่อน' : r.again ? 'เตือนซ้ำแล้ว' : 'ถาม' + names(r.to) + 'แล้ว อย่าเพิ่งโอนนะ', !r.to.length);
+    });
+  }
+  function askNoteSheet(id) {
+    var x = S.ask && S.ask.mine;
+    if (!x || x.id !== id) return;
+    openSheet('เล่าเพิ่ม', '<form id="ask-note-form" novalidate><p class="muted" style="margin-top:8px">เช่น เขาบอกว่าเป็นใคร ให้โอนเท่าไร ไปบัญชีไหน · เห็นแค่' + esc(names(x.to)) + '</p>' +
+      '<label class="field"><span>ที่อยากเล่า</span><textarea class="input" name="note" maxlength="200" rows="3" data-voice>' + esc(x.note) + '</textarea></label>' +
+      '<p class="err" role="alert"></p><div class="btn-row"><button class="btn primary" type="submit">ส่ง</button></div></form>', function (el) {
+      var f = $('#ask-note-form', el);
+      f.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        quiet(busy(f.querySelector('[type=submit]'), async function () {
+          await S.api.askMore(x.id, { note: f.note.value }); closeSheet(); await askLoad(); render(); toast('ส่งแล้ว');
+        }));
+      });
+    });
+  }
+  // รูปหน้าจอ → JPEG ไม่เกิน ~1 MB (เก็บในฐานข้อมูล ปิดเรื่องแล้วลบพร้อมกัน)
+  function askImage(file) {
+    return new Promise(function (ok, bad) {
+      var url = URL.createObjectURL(file), img = new Image();
+      img.onload = function () {
+        URL.revokeObjectURL(url);
+        var tries = [[1600, 0.75], [1280, 0.65], [1000, 0.6], [800, 0.55]];
+        for (var i = 0; i < tries.length; i++) {
+          var k = Math.min(1, tries[i][0] / Math.max(img.naturalWidth, img.naturalHeight)), cv = document.createElement('canvas');
+          cv.width = Math.max(1, Math.round(img.naturalWidth * k)); cv.height = Math.max(1, Math.round(img.naturalHeight * k));
+          var g = cv.getContext('2d');
+          g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(img, 0, 0, cv.width, cv.height);
+          var d = cv.toDataURL('image/jpeg', tries[i][1]);
+          if (d.length <= 1350000) return ok(d);
+        }
+        bad(new Error('รูปใหญ่เกินไป ลองรูปอื่น'));
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); bad(new Error('เปิดรูปนี้ไม่ได้ ลองรูปอื่น')); };
+      img.src = url;
+    });
   }
 
   /* ในหน้า "ฉัน": ตั้งหน้าตาของตัวเอง + เบอร์โทร */
@@ -1443,15 +1650,15 @@
     if (want && !S.poll) S.poll = setInterval(function () { quiet(locLoad().then(paintLocLive)); }, 15000);
     else if (!want && S.poll) { clearInterval(S.poll); S.poll = null; }
     // ขอความช่วยเหลือ: มีเรื่องเปิดอยู่ = ดูทุก 15 วินาที · ปกติ = ทุก 1 นาที (แจ้งเตือนในเครื่องเป็นทางหลัก)
-    var live = !!(S.help && (S.help.mine || S.help.calls.length));
+    var live = !!(S.help && (S.help.mine || S.help.calls.length)) || !!(S.ask && (S.ask.mine || S.ask.calls.length));
     var every = S.sess && !S.pin && S.info && S.info.me && document.visibilityState === 'visible' ? (live ? 15000 : 60000) : 0;
     if (S.hpoll && S.hpollMs !== every) { clearInterval(S.hpoll); S.hpoll = null; }
     if (every && !S.hpoll) { S.hpollMs = every; S.hpoll = setInterval(helpTick, every); }
   }
-  function helpTick() {
-    var was = JSON.stringify(S.help);
-    quiet(helpLoad().then(function () {
-      if (JSON.stringify(S.help) === was || sheet.open) return pollSync();
+  function helpTick() {   // ขอความช่วยเหลือ + ถามก่อนโอน
+    var was = JSON.stringify([S.help, S.ask]);
+    quiet(Promise.all([helpLoad(), askLoad()]).then(function () {
+      if (JSON.stringify([S.help, S.ask]) === was || sheet.open) return pollSync();
       var a = document.activeElement;
       if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return pollSync();   // กำลังพิมพ์อยู่ ไม่วาดทับ
       render();
@@ -2509,6 +2716,43 @@
       }
       case 'loc-refresh': return busy(btn, async function () { await locLoad(); render(); });
       case 'help-refresh': return busy(btn, async function () { await helpLoad(); render(); });
+      case 'ask-refresh': return busy(btn, async function () { await askLoad(); render(); });
+      case 'ask-send': return askGo(btn, id);
+      case 'ask-again': return askGo(btn, null);
+      case 'ask-pick': { var af = $('#ask-file'); if (af) af.click(); return; }
+      case 'ask-note': return askNoteSheet(id);
+      case 'ask-photo': return busy(btn, async function () {
+        var d = await S.api.askPhoto(id);
+        if (!d) throw new Error('ไม่พบรูปนี้ อาจปิดเรื่องไปแล้ว');
+        openSheet('รูปหน้าจอ', '<img class="ask-img" src="' + esc(d) + '" alt="รูปหน้าจอที่ส่งมา">');
+      });
+      case 'ask-photo-drop': return busy(btn, async function () {
+        await S.api.askMore(id, { photo: null }); await askLoad(); render(); toast('เอารูปออกแล้ว');
+      });
+      case 'ask-reply': {
+        var ac = askCalls().find(function (c) { return c.id === id; }), an = ac ? member(ac.member).name : '';
+        return busy(btn, async function () {
+          await S.api.askReply(id, btn.dataset.k); await askLoad(); render();
+          toast(btn.dataset.k === 'wait' ? 'บอก' + an + 'แล้ว ว่าอย่าเพิ่งโอน' : 'บอก' + an + 'แล้ว ว่าจะโทรหา โทรเลยนะ');
+        });
+      }
+      case 'ask-close': {
+        var ah = btn.dataset.how;
+        if (ah === 'ok' && !confirm('ปิดเรื่องนี้ว่าเรียบร้อยแล้ว? รูปกับที่เล่าไว้จะถูกลบ')) return;
+        return busy(btn, async function () {
+          await S.api.askClose(id, ah); await askLoad(); render();
+          toast(ah === 'mistake' ? 'ยกเลิกแล้ว บอกทุกคนว่ากดผิด' : 'ปิดเรื่องแล้ว บอกทุกคนแล้ว');
+        });
+      }
+      case 'ask-word': return busy(btn, async function () {
+        var w = await S.api.askWord();
+        if (!w) throw new Error('ดูคำลับไม่ได้ ถามผู้ดูแล');
+        S.askWord = w; render();
+      });
+      case 'ask-word-hide': S.askWord = null; return render();
+      case 'ask-word-clear':
+        if (!confirm('ลบคำลับครอบครัว? คนในบ้านจะไม่เห็นคำลับในแอปอีก')) return;
+        return busy(btn, async function () { await S.api.askCfg({ word: null }); S.askWord = null; await askLoad(); render(); toast('ลบคำลับแล้ว'); });
       case 'help-ask':
         if (btn.dataset.fired) { delete btn.dataset.fired; return; }   // กดค้างส่งไปแล้ว
         return helpAsk();
@@ -2607,9 +2851,41 @@
     e.preventDefault();
     var btn = f.querySelector('[type=submit]'), ids = [].slice.call(f.querySelectorAll('[name=w]:checked')).map(function (x) { return x.value; });
     quiet(busy(btn, async function () {
-      await S.api.careSet(ids); await Promise.all([helpLoad(), S.api.morning().then(function (m) { S.morning = m; })]); render();
+      await S.api.careSet(ids); await Promise.all([helpLoad(), askLoad(), S.api.morning().then(function (m) { S.morning = m; })]); render();
       toast(ids.length ? 'บันทึกแล้ว' : 'บันทึกแล้ว จะบอกทุกคนในบ้าน');
     }));
+  });
+  // ถามก่อนโอน: ส่งรูปหน้าจอ
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t || t.id !== 'ask-file') return;
+    var fl = t.files && t.files[0], x = S.ask && S.ask.mine;
+    t.value = '';
+    if (!fl || !x) return;
+    S.askUp = true; render();
+    quiet(askImage(fl).then(function (d) { return S.api.askMore(x.id, { photo: d }); })
+      .then(function () { return askLoad(); })
+      .then(function () { toast('ส่งรูปแล้ว'); }, function (err) { toast(G.FamData.thaiError(err), true); throw err; })
+      .finally(function () { S.askUp = false; render(); }));
+  });
+  // ถามก่อนโอน: ผู้ดูแลตั้งคำลับ + ใครเห็น + มุก
+  document.addEventListener('submit', function (e) {
+    var f = e.target;
+    if (!f || f.id !== 'ask-cfg-form') return;
+    e.preventDefault();
+    var err = f.querySelector('.err'), btn = f.querySelector('[type=submit]');
+    var w = f.elements.word.value.replace(/\s+/g, ' ').trim();
+    var lines = f.elements.tips.value.split('\n').map(function (x) { return x.trim(); }).filter(Boolean);
+    err.textContent = '';
+    if (w && w.length < 2) { err.textContent = 'คำลับต้องยาวอย่างน้อย 2 ตัวอักษร'; return; }
+    if (lines.length > 8) { err.textContent = 'มุกใส่ได้ไม่เกิน 8 ข้อ'; return; }
+    var p = { viewers: [].slice.call(f.querySelectorAll('[name=v]:checked')).map(function (x) { return x.value; }),
+      tips: lines.length && lines.join('\n') !== TIPS.join('\n') ? lines : null };
+    if (w) p.word = w;
+    quiet(busy(btn, async function () {
+      await S.api.askCfg(p); S.askWord = null; await askLoad(); render();
+      toast(w ? 'บันทึกคำลับแล้ว บอกคนในบ้านด้วยปากนะ' : 'บันทึกแล้ว');
+    }).catch(function (x) { err.textContent = G.FamData.thaiError(x); }));
   });
   // ปุ่มแดง: กดค้าง 2 วินาที = ส่งเลย (ปล่อยก่อน / เลื่อนนิ้ว = ยกเลิก)
   function holdStop() { if (S.hold) { clearTimeout(S.hold.t); S.hold.b.classList.remove('holding'); S.hold = null; } }

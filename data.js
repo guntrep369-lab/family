@@ -156,6 +156,15 @@
       helpReply: function (call, kind) { return rpc('fam_help_reply', { p_call: call, p_kind: kind }); },
       helpClose: function (call, how) { return rpc('fam_help_close', { p_call: call, p_how: how }); },
       careSet: function (ids) { return rpc('fam_care_set', { p_ids: ids }); },
+      // ถามก่อนโอน (C26)
+      ask: function () { return rpc('fam_ask'); },
+      askSend: function (p) { return rpc('fam_ask_send', { p: p || {} }); },
+      askMore: function (call, p) { return rpc('fam_ask_more', { p_call: call, p: p }); },
+      askPhoto: function (call) { return rpc('fam_ask_photo', { p_call: call }); },
+      askReply: function (call, kind) { return rpc('fam_ask_reply', { p_call: call, p_kind: kind }); },
+      askClose: function (call, how) { return rpc('fam_ask_close', { p_call: call, p_how: how }); },
+      askWord: function () { return rpc('fam_ask_word'); },
+      askCfg: function (p) { return rpc('fam_ask_cfg', { p: p }); },
     };
   }
 
@@ -262,6 +271,17 @@
       return w.length ? w : D.members.filter(function (m) { return m.id !== id && m.active && m.user_id; }).map(function (m) { return m.id; });
     }
     function openCall(id) { return helps().calls.find(function (c) { return c.id === id && !c.closed_at; }); }
+    // ถามก่อนโอน (C26): ผู้รับชุดเดียวกับขอความช่วยเหลือ · คำลับตัวอย่าง ให้ทุกคนที่มีบัญชีเห็น · มุกใช้แบบตั้งต้นในแอป
+    function asks() {
+      if (!D.ask) {
+        D.ask = { calls: [], replies: [], photos: {}, cfg: { word: 'ข้าวเหนียวมะม่วง', tips: null },
+          viewers: D.members.filter(function (m) { return m.active && m.user_id; }).map(function (m) { return m.id; }) };
+        save();
+      }
+      return D.ask;
+    }
+    function openAsk(id) { return asks().calls.find(function (c) { return c.id === id && !c.closed_at; }); }
+    function wordOk() { var me = mid(); return !!me && (admin() || asks().viewers.indexOf(me) >= 0); }
     function pays() {
       if (!D.pay) {
         D.pay = {};
@@ -740,6 +760,98 @@
         if (!c || (c.member_id !== me && c.to_ids.indexOf(me) < 0)) return no('ไม่พบ หรือเรื่องนี้ปิดไปแล้ว');
         if ((how !== 'ok' && how !== 'mistake') || (how === 'mistake' && c.member_id !== me)) return no('ข้อมูลไม่ถูกต้อง');
         c.closed_at = iso(); c.closed_by = me; c.closed_how = how; c.lat = c.lng = c.acc = null; save(); return wait();
+      },
+      ask: function () {
+        var me = mid(), A = asks();
+        if (!me) return wait(null);
+        var reps = function (c) { return A.replies.filter(function (r) { return r.call_id === c.id; }).map(function (r) { return { id: r.member_id, kind: r.kind, at: r.at }; }); };
+        var row = function (c) { return { id: c.id, at: c.at, kind: c.kind, note: c.note, photo: !!A.photos[c.id], replies: reps(c) }; };
+        var mine = A.calls.find(function (c) { return c.member_id === me && !c.closed_at; });
+        return wait(copy({
+          to: careIds(me), chosen: morn().watchers.some(function (w) { return w.member_id === me; }),
+          mine: mine ? Object.assign(row(mine), { to: mine.to_ids }) : null,
+          calls: A.calls.filter(function (c) { return !c.closed_at && c.to_ids.indexOf(me) >= 0 && active(c.member_id); })
+            .sort(function (a, b) { return a.at < b.at ? 1 : -1; }).map(function (c) { return Object.assign(row(c), { member: c.member_id }); }),
+          word: { set: !!A.cfg.word, see: wordOk() },
+          tips: A.cfg.tips,
+          viewers: admin() ? A.viewers.slice().sort() : null,
+        }));
+      },
+      askSend: function (p) {
+        var me = mid(), A = asks();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        var c = A.calls.find(function (x) { return x.member_id === me && !x.closed_at; });
+        if (c) {
+          if (Date.now() - Date.parse(c.pinged_at) < 60000) return wait({ id: c.id, to: c.to_ids, again: true, sent: false });
+          c.pinged_at = iso(); save(); return wait({ id: c.id, to: c.to_ids, again: true, sent: true });
+        }
+        if (!p || ['official', 'kin', 'link', 'app', 'other'].indexOf(p.kind) < 0) return no('เลือกก่อนว่าเป็นแบบไหน');
+        c = { id: 'a' + Date.now().toString(36), member_id: me, kind: p.kind, note: '', to_ids: careIds(me), at: iso(), pinged_at: iso(), closed_at: null };
+        A.calls.push(c); save();
+        return wait({ id: c.id, to: c.to_ids, again: false, sent: true });
+      },
+      askMore: function (call, p) {
+        var me = mid(), A = asks(), c = openAsk(call);
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!p || typeof p !== 'object') return no('ข้อมูลไม่ถูกต้อง');
+        if (!c || c.member_id !== me) return no('ไม่พบ หรือเรื่องนี้ปิดไปแล้ว');
+        if ('note' in p) { if (typeof p.note !== 'string') return no('ข้อมูลไม่ถูกต้อง'); c.note = p.note.trim().slice(0, 200); }
+        if ('photo' in p) {
+          if (p.photo === null) delete A.photos[c.id];
+          else if (typeof p.photo === 'string' && p.photo.length <= 1400000 && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(p.photo)) A.photos[c.id] = p.photo;
+          else return no('รูปนี้ใช้ไม่ได้ หรือใหญ่เกินไป');
+        }
+        try { save(); } catch (e) { delete A.photos[c.id]; return Promise.reject(e); }
+        return wait();
+      },
+      askPhoto: function (call) {
+        var me = mid(), A = asks(), c = openAsk(call);
+        return wait(c && me && (c.member_id === me || c.to_ids.indexOf(me) >= 0) ? A.photos[c.id] || null : null);
+      },
+      askReply: function (call, kind) {
+        var me = mid(), A = asks(), c = openAsk(call);
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (kind !== 'call' && kind !== 'wait') return no('ข้อมูลไม่ถูกต้อง');
+        if (!c || c.to_ids.indexOf(me) < 0) return no('ไม่พบ หรือเรื่องนี้ปิดไปแล้ว');
+        var r = A.replies.find(function (x) { return x.call_id === call && x.member_id === me; });
+        if (r) { r.kind = kind; r.at = iso(); } else A.replies.push({ call_id: call, member_id: me, kind: kind, at: iso() });
+        save(); return wait();
+      },
+      askClose: function (call, how) {
+        var me = mid(), A = asks(), c = openAsk(call);
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!c || (c.member_id !== me && c.to_ids.indexOf(me) < 0)) return no('ไม่พบ หรือเรื่องนี้ปิดไปแล้ว');
+        if ((how !== 'ok' && how !== 'mistake') || (how === 'mistake' && c.member_id !== me)) return no('ข้อมูลไม่ถูกต้อง');
+        c.closed_at = iso(); c.closed_by = me; c.closed_how = how; c.note = ''; delete A.photos[c.id]; save(); return wait();
+      },
+      askWord: function () { return wait(wordOk() ? asks().cfg.word : null); },
+      askCfg: function (p) {
+        var A = asks();
+        if (!admin()) return no('เฉพาะผู้ดูแล');
+        if (!p || typeof p !== 'object' || Array.isArray(p)) return no('ข้อมูลไม่ถูกต้อง');
+        var cfg = { word: A.cfg.word, tips: A.cfg.tips }, viewers = A.viewers;
+        if ('word' in p) {
+          if (p.word === null) cfg.word = null;
+          else if (typeof p.word === 'string') {
+            var w = p.word.replace(/\s+/g, ' ').trim();
+            if (w.length < 2 || w.length > 40) return no('คำลับต้องยาว 2–40 ตัวอักษร');
+            cfg.word = w;
+          } else return no('ข้อมูลไม่ถูกต้อง');
+        }
+        if ('viewers' in p) {
+          if (!Array.isArray(p.viewers) || p.viewers.length > 20) return no('ข้อมูลไม่ถูกต้อง');
+          if (p.viewers.some(function (i) { return !D.members.some(function (m) { return m.id === i && m.active && m.user_id; }); })) return no('เลือกได้เฉพาะคนในบ้านที่มีบัญชี');
+          viewers = p.viewers.filter(function (x, i, a) { return a.indexOf(x) === i; });
+        }
+        if ('tips' in p) {
+          if (p.tips === null) cfg.tips = null;
+          else if (Array.isArray(p.tips) && p.tips.every(function (t) { return typeof t === 'string'; })) {
+            var tl = p.tips.map(function (t) { return t.trim().slice(0, 140); }).filter(Boolean);
+            if (tl.length > 8) return no('มุกใส่ได้ไม่เกิน 8 ข้อ');
+            cfg.tips = tl.length ? tl : null;
+          } else return no('ข้อมูลไม่ถูกต้อง');
+        }
+        A.cfg = cfg; A.viewers = viewers; save(); return wait();
       },
       careSet: function (ids) {
         var me = mid(), M = morn();

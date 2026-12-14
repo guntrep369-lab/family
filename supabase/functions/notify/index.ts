@@ -58,7 +58,7 @@ Deno.serve(async (req) => {
       await Promise.all(mine.map(async (s) => {
         try {
           const r = await sendPush(s, { title: j.title, body: j.body, url: j.url, tag: j.tag, kind: j.kind }, vapid,
-            { ttl: j.kind === 'loc' ? 3600 : 86400, urgency: j.kind === 'loc' || j.kind === 'help' ? 'high' : 'normal' });
+            { ttl: j.kind === 'loc' ? 3600 : 86400, urgency: j.kind === 'loc' || j.kind === 'help' || j.kind === 'ask' ? 'high' : 'normal' });
           await r.body?.cancel();
           if (r.ok) { delivered = true; ok.add(s.id); out.sent++; }
           else if (r.status === 404 || r.status === 410) { gone.add(s.id); out.gone++; }

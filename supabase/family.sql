@@ -612,7 +612,7 @@ create table if not exists public.member_prefs (
 create table if not exists public.push_outbox (
   id        bigint generated always as identity primary key,
   member_id uuid not null references public.members (id) on delete cascade,
-  kind      text not null check (kind in ('debt', 'loc', 'family', 'test', 'help')),
+  kind      text not null check (kind in ('debt', 'loc', 'family', 'test', 'help', 'ask')),
   title     text not null,
   body      text not null,
   url       text not null default './',
@@ -622,9 +622,9 @@ create table if not exists public.push_outbox (
   tries     smallint not null default 0
 );
 create index if not exists push_outbox_unsent on public.push_outbox (id) where sent_at is null;
--- ฐานข้อมูลเดิม: เพิ่มชนิด help (ขอความช่วยเหลือ C28) ให้กฎเดิม
+-- ฐานข้อมูลเดิม: เพิ่มชนิด help (ขอความช่วยเหลือ C28) + ask (ถามก่อนโอน C26) ให้กฎเดิม
 alter table public.push_outbox drop constraint if exists push_outbox_kind_check;
-alter table public.push_outbox add constraint push_outbox_kind_check check (kind in ('debt', 'loc', 'family', 'test', 'help'));
+alter table public.push_outbox add constraint push_outbox_kind_check check (kind in ('debt', 'loc', 'family', 'test', 'help', 'ask'));
 create index if not exists push_outbox_member on public.push_outbox (member_id, at);
 
 create table if not exists private.push_config (
@@ -877,6 +877,10 @@ begin
   update public.help_calls set closed_at = now(), closed_how = 'auto', lat = null, lng = null, acc = null where closed_at is null and at < now() - interval '24 hours';
   update public.help_calls set lat = null, lng = null, acc = null where lat is not null and coalesce(loc_at, at) < now() - interval '24 hours';
   delete from public.help_calls where at < now() - interval '90 days';
+  -- ถามก่อนโอน (C26): ค้างเกิน 24 ชม. = ปิดเอง ลบรูป + ข้อความ · เก็บแค่แบบไหน/เวลา 90 วัน
+  update public.ask_calls set closed_at = now(), closed_how = 'auto', note = '' where closed_at is null and at < now() - interval '24 hours';
+  delete from public.ask_photos ph using public.ask_calls c where c.id = ph.call_id and c.closed_at is not null;
+  delete from public.ask_calls where at < now() - interval '90 days';
   if exists (select 1 from public.push_outbox where sent_at is null and tries < 3 and at > now() - interval '1 day') then
     perform private.push_kick();
   end if;
@@ -1560,3 +1564,272 @@ revoke execute on function public.fam_help_send(), public.fam_help_loc(jsonb), p
   public.fam_care_set(jsonb), public.fam_help() from public, anon;
 grant execute on function public.fam_help_send(), public.fam_help_loc(jsonb), public.fam_help_reply(uuid, text), public.fam_help_close(uuid, text),
   public.fam_care_set(jsonb), public.fam_help() to authenticated;
+
+-- ════════════════════════════════════════════════════════════════════════════
+--  ถามก่อนโอน (C26) — กันมิจฉาชีพ
+--  • มีคนขอให้โอนเงิน → เลือกว่าแบบไหน = ถามคนที่เลือกไว้ทันที (care_watchers ชุดเดียวกับ C7 / C28
+--    ยังไม่เลือกใคร = ทุกคนในบ้านที่มีบัญชี) · รายชื่อผู้รับจดไว้ตอนกด (to_ids)
+--  • แจ้งเตือนเขียนแค่ "แม่อยากถามอะไรด่วน" · แบบไหน / เล่าเพิ่ม / รูปหน้าจอ เปิดแอปถึงเห็น
+--    เห็นเฉพาะเจ้าของเรื่อง + คนที่ได้รับ (ผู้ดูแลก็ไม่เห็นถ้าไม่ได้ถูกเลือก)
+--  • คนที่ได้รับตอบ "เดี๋ยวโทรหา" / "อย่าเพิ่งโอน รอก่อน" → ขึ้นจอเจ้าของตัวใหญ่ + แจ้งเตือนเจ้าของ
+--  • ปิดเรื่อง = ลบรูปกับข้อความเล่าเพิ่มทันที · ค้างเกิน 24 ชม. ปิดเอง · เก็บแค่ "แบบไหน + เวลา" 90 วัน
+--  • คำลับครอบครัว: ผู้ดูแลตั้ง + เลือกว่าใครเห็น (ผู้ดูแลเห็นเสมอ) · มุกที่เจอบ่อย: ทุกคนในบ้านเห็น ผู้ดูแลแก้ได้
+--  • แอปไม่ฟังสาย ไม่อ่านแชต ไม่ตรวจเลขบัญชี
+-- ════════════════════════════════════════════════════════════════════════════
+create table if not exists public.ask_calls (
+  id         uuid primary key default gen_random_uuid(),
+  member_id  uuid not null references public.members (id) on delete cascade,
+  kind       text not null check (kind in ('official', 'kin', 'link', 'app', 'other')),
+  note       text not null default '' check (length(note) <= 200),
+  to_ids     uuid[] not null default '{}',
+  at         timestamptz not null default now(),
+  pinged_at  timestamptz not null default now(),
+  closed_at  timestamptz,
+  closed_by  uuid references public.members (id) on delete set null,
+  closed_how text check (closed_how in ('ok', 'mistake', 'auto'))
+);
+create unique index if not exists ask_calls_one_open on public.ask_calls (member_id) where closed_at is null;
+create index if not exists ask_calls_member on public.ask_calls (member_id);
+create index if not exists ask_calls_closed_by on public.ask_calls (closed_by);
+
+-- รูปหน้าจอ 1 รูปต่อเรื่อง เก็บในฐานข้อมูล (ปิดเรื่องแล้วลบได้ทันที ไม่มีไฟล์ค้างในที่เก็บไฟล์)
+create table if not exists public.ask_photos (
+  call_id uuid primary key references public.ask_calls (id) on delete cascade,
+  data    text not null check (length(data) <= 1400000 and data ~ '^data:image/jpeg;base64,[A-Za-z0-9+/]+=*$'),
+  at      timestamptz not null default now()
+);
+
+create table if not exists public.ask_replies (
+  call_id   uuid not null references public.ask_calls (id) on delete cascade,
+  member_id uuid not null references public.members (id) on delete cascade,
+  kind      text not null check (kind in ('call', 'wait')),
+  at        timestamptz not null default now(),
+  primary key (call_id, member_id)
+);
+create index if not exists ask_replies_member on public.ask_replies (member_id);
+
+-- คำลับครอบครัว + มุกที่เจอบ่อย (แถวเดียวทั้งบ้าน · tips ว่าง = ใช้ข้อความตั้งต้นในแอป)
+create table if not exists public.scam_cfg (
+  id      smallint primary key default 1 check (id = 1),
+  word    text check (word is null or length(word) between 2 and 40),
+  word_at timestamptz,
+  tips    jsonb check (tips is null or (jsonb_typeof(tips) = 'array' and jsonb_array_length(tips) between 1 and 8)),
+  at      timestamptz not null default now()
+);
+create table if not exists public.scam_word_viewers (
+  member_id uuid primary key references public.members (id) on delete cascade
+);
+
+alter table public.ask_calls enable row level security;
+alter table public.ask_photos enable row level security;
+alter table public.ask_replies enable row level security;
+alter table public.scam_cfg enable row level security;
+alter table public.scam_word_viewers enable row level security;
+revoke all on public.ask_calls, public.ask_photos, public.ask_replies, public.scam_cfg, public.scam_word_viewers from anon, authenticated;
+
+-- แจ้งทุกคนในเรื่อง ยกเว้น p_skip
+create or replace function private.ask_tell(p_call uuid, p_skip uuid, p_body text) returns void
+language plpgsql security definer set search_path = '' as $$
+declare c public.ask_calls;
+begin
+  select * into c from public.ask_calls where id = p_call;
+  perform private.notify(x, 'ask', p_body, './#ask', 'ask-' || c.id)
+     from unnest(array_append(c.to_ids, c.member_id)) x where x is distinct from p_skip;
+end $$;
+
+-- ถาม p: {kind} · มีเรื่องที่ถามค้างอยู่ = เตือนซ้ำ (ห่างกันอย่างน้อย 1 นาที) ไม่สร้างใหม่
+create or replace function public.fam_ask_send(p jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_me uuid := private.my_mid();
+  c public.ask_calls;
+  v_new boolean := false;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  select * into c from public.ask_calls where member_id = v_me and closed_at is null;
+  if not found then
+    if p is null or jsonb_typeof(p) <> 'object' or jsonb_typeof(p -> 'kind') is distinct from 'string'
+       or (p ->> 'kind') not in ('official', 'kin', 'link', 'app', 'other') then
+      raise exception 'เลือกก่อนว่าเป็นแบบไหน' using errcode = 'P0001';
+    end if;
+    insert into public.ask_calls (member_id, kind, to_ids) values (v_me, p ->> 'kind', private.care_people(v_me))
+    on conflict (member_id) where closed_at is null do nothing
+    returning * into c;
+    v_new := c.id is not null;
+    if not v_new then select * into c from public.ask_calls where member_id = v_me and closed_at is null; end if;
+  end if;
+  if not v_new then
+    if c.pinged_at > now() - interval '1 minute' then
+      return jsonb_build_object('id', c.id, 'to', to_jsonb(c.to_ids), 'again', true, 'sent', false);
+    end if;
+    update public.ask_calls set pinged_at = now(),
+      to_ids = array(select distinct x from unnest(c.to_ids || private.care_people(v_me)) x order by x)
+    where id = c.id returning * into c;
+  end if;
+  perform private.notify(x, 'ask', private.mname(v_me) || case when v_new then 'อยากถามอะไรด่วน เปิดแอปดูหน่อย' else 'ยังรอคำตอบ เปิดแอปดูหน่อย' end,
+                         './#ask', 'ask-' || c.id)
+     from unnest(c.to_ids) x;
+  return jsonb_build_object('id', c.id, 'to', to_jsonb(c.to_ids), 'again', not v_new, 'sent', true);
+end $$;
+
+-- เจ้าของเรื่องเพิ่มรายละเอียด p: {note?: ข้อความ, photo?: 'data:image/jpeg;base64,…' | null (เอารูปออก)}
+create or replace function public.fam_ask_more(p_call uuid, p jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid(); c public.ask_calls; v_t text;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if p is null or jsonb_typeof(p) <> 'object' then raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001'; end if;
+  select * into c from public.ask_calls where id = p_call and member_id = v_me and closed_at is null;
+  if not found then raise exception 'ไม่พบ หรือเรื่องนี้ปิดไปแล้ว' using errcode = 'P0001'; end if;
+  if p ? 'note' then
+    if jsonb_typeof(p -> 'note') <> 'string' then raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001'; end if;
+    update public.ask_calls set note = left(btrim(p ->> 'note'), 200) where id = c.id;
+  end if;
+  if p ? 'photo' then
+    v_t := jsonb_typeof(p -> 'photo');
+    if v_t = 'null' then
+      delete from public.ask_photos where call_id = c.id;
+    elsif v_t = 'string' and length(p ->> 'photo') <= 1400000 and (p ->> 'photo') ~ '^data:image/jpeg;base64,[A-Za-z0-9+/]+=*$' then
+      insert into public.ask_photos (call_id, data) values (c.id, p ->> 'photo')
+      on conflict (call_id) do update set data = excluded.data, at = now();
+    else
+      raise exception 'รูปนี้ใช้ไม่ได้ หรือใหญ่เกินไป' using errcode = 'P0001';
+    end if;
+  end if;
+end $$;
+
+-- รูปหน้าจอของเรื่องที่เปิดอยู่ — เจ้าของ + คนที่ได้รับเท่านั้น
+create or replace function public.fam_ask_photo(p_call uuid) returns text
+language sql stable security definer set search_path = '' as $$
+  with me as (select private.my_mid() as id)
+  select ph.data from public.ask_photos ph join public.ask_calls c on c.id = ph.call_id, me
+   where c.id = p_call and c.closed_at is null and me.id is not null and (c.member_id = me.id or me.id = any (c.to_ids))
+$$;
+
+-- คนที่ได้รับตอบ: call = เดี๋ยวโทรหา · wait = อย่าเพิ่งโอน รอก่อน (ตอบซ้ำแบบเดิม = ไม่แจ้งซ้ำ)
+-- แจ้งเจ้าของพร้อมคำตอบ (ให้เห็นบนจอล็อกทันที) · แจ้งคนอื่นในเรื่องแค่ว่ามีคนรับเรื่องแล้ว
+create or replace function public.fam_ask_reply(p_call uuid, p_kind text) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid(); c public.ask_calls; v_old text; v_me_name text; v_who text;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if coalesce(p_kind, '') not in ('call', 'wait') then raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001'; end if;
+  select * into c from public.ask_calls where id = p_call and closed_at is null and v_me = any (to_ids);
+  if not found then raise exception 'ไม่พบ หรือเรื่องนี้ปิดไปแล้ว' using errcode = 'P0001'; end if;
+  select kind into v_old from public.ask_replies where call_id = c.id and member_id = v_me;
+  insert into public.ask_replies (call_id, member_id, kind) values (c.id, v_me, p_kind)
+  on conflict (call_id, member_id) do update set kind = excluded.kind, at = now();
+  if v_old is distinct from p_kind then
+    v_me_name := private.mname(v_me); v_who := private.mname(c.member_id);
+    perform private.notify(c.member_id, 'ask', v_me_name || case when p_kind = 'wait' then 'บอกว่า อย่าเพิ่งโอน รอก่อน' else 'จะโทรหาเดี๋ยวนี้ รอรับสายนะ' end,
+                           './#ask', 'ask-' || c.id);
+    perform private.notify(x, 'ask', v_me_name || 'รับเรื่องของ' || v_who || 'แล้ว', './#ask', 'ask-' || c.id)
+       from unnest(c.to_ids) x where x <> v_me;
+  end if;
+end $$;
+
+-- ปิดเรื่อง: เจ้าของ ok / mistake (กดผิด) · คนที่ได้รับ ok เท่านั้น · ปิดแล้วลบรูป + ข้อความทันที
+create or replace function public.fam_ask_close(p_call uuid, p_how text) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid(); c public.ask_calls; v_me_name text;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  select * into c from public.ask_calls where id = p_call and closed_at is null and (member_id = v_me or v_me = any (to_ids));
+  if not found then raise exception 'ไม่พบ หรือเรื่องนี้ปิดไปแล้ว' using errcode = 'P0001'; end if;
+  if coalesce(p_how, '') not in ('ok', 'mistake') or (p_how = 'mistake' and c.member_id <> v_me) then
+    raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001';
+  end if;
+  update public.ask_calls set closed_at = now(), closed_by = v_me, closed_how = p_how, note = '' where id = c.id;
+  delete from public.ask_photos where call_id = c.id;
+  v_me_name := private.mname(v_me);
+  perform private.ask_tell(c.id, v_me, case
+    when p_how = 'mistake' then v_me_name || 'ยกเลิกแล้ว กดผิด ไม่เป็นไร'
+    when c.member_id = v_me then v_me_name || 'บอกว่าเรียบร้อยแล้ว ไม่ต้องห่วง'
+    else v_me_name || 'ปิดเรื่องแล้ว เรียบร้อยดี' end);
+end $$;
+
+-- คำลับครอบครัว: ผู้ดูแล + คนที่ผู้ดูแลเลือกเท่านั้น (ไม่ได้รับสิทธิ์ = ได้ null)
+create or replace function public.fam_ask_word() returns text
+language sql stable security definer set search_path = '' as $$
+  select case when private.my_mid() is not null and (private.is_admin()
+      or exists (select 1 from public.scam_word_viewers v where v.member_id = private.my_mid()))
+    then (select word from public.scam_cfg where id = 1) end
+$$;
+
+-- ผู้ดูแลตั้งค่า p: {word?: ข้อความ | null (ลบ), viewers?: [member id], tips?: [ข้อความ] | null (กลับเป็นแบบตั้งต้น)}
+create or replace function public.fam_ask_cfg(p jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_w text; v_ids uuid[]; v_tips jsonb;
+begin
+  if not private.is_admin() then raise exception 'เฉพาะผู้ดูแล' using errcode = 'P0001'; end if;
+  if p is null or jsonb_typeof(p) <> 'object' then raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001'; end if;
+  insert into public.scam_cfg (id) values (1) on conflict (id) do nothing;
+  if p ? 'word' then
+    if jsonb_typeof(p -> 'word') = 'null' then
+      update public.scam_cfg set word = null, word_at = now(), at = now() where id = 1;
+    elsif jsonb_typeof(p -> 'word') = 'string' then
+      v_w := btrim(regexp_replace(p ->> 'word', '\s+', ' ', 'g'));
+      if length(v_w) < 2 or length(v_w) > 40 then raise exception 'คำลับต้องยาว 2–40 ตัวอักษร' using errcode = 'P0001'; end if;
+      update public.scam_cfg set word = v_w, word_at = now(), at = now() where id = 1;
+    else
+      raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001';
+    end if;
+  end if;
+  if p ? 'viewers' then
+    if jsonb_typeof(p -> 'viewers') <> 'array' or jsonb_array_length(p -> 'viewers') > 20 then
+      raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001';
+    end if;
+    select coalesce(array_agg(distinct a.v::uuid), '{}') into v_ids from jsonb_array_elements_text(p -> 'viewers') as a(v);
+    if exists (select 1 from unnest(v_ids) i
+                where not exists (select 1 from public.members m where m.id = i and m.active and m.user_id is not null)) then
+      raise exception 'เลือกได้เฉพาะคนในบ้านที่มีบัญชี' using errcode = 'P0001';
+    end if;
+    delete from public.scam_word_viewers where member_id <> all (v_ids);
+    insert into public.scam_word_viewers (member_id) select i from unnest(v_ids) i on conflict do nothing;
+  end if;
+  if p ? 'tips' then
+    if jsonb_typeof(p -> 'tips') = 'null' then
+      v_tips := null;
+    elsif jsonb_typeof(p -> 'tips') = 'array'
+          and not exists (select 1 from jsonb_array_elements(p -> 'tips') as a(v) where jsonb_typeof(a.v) <> 'string') then
+      select jsonb_agg(left(btrim(a.t), 140) order by a.n) into v_tips
+        from jsonb_array_elements_text(p -> 'tips') with ordinality as a(t, n) where btrim(a.t) <> '';
+      if v_tips is not null and jsonb_array_length(v_tips) > 8 then raise exception 'มุกใส่ได้ไม่เกิน 8 ข้อ' using errcode = 'P0001'; end if;
+    else
+      raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001';
+    end if;
+    update public.scam_cfg set tips = v_tips, at = now() where id = 1;
+  end if;
+end $$;
+
+-- ของฉัน (เรื่องที่ถามค้าง + ใครตอบ) · เรื่องของคนอื่นที่ถามฉัน · คำลับ (มีไหม / ฉันดูได้ไหม — ไม่ส่งตัวคำ) · มุก
+create or replace function public.fam_ask() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  with me as (select private.my_mid() as id)
+  select case when (select id from me) is null then null else jsonb_build_object(
+    'to', to_jsonb(private.care_people((select id from me))),
+    'chosen', exists (select 1 from public.care_watchers w, me where w.member_id = me.id),
+    'mine', (select jsonb_build_object('id', c.id, 'at', c.at, 'kind', c.kind, 'note', c.note, 'to', to_jsonb(c.to_ids),
+        'photo', exists (select 1 from public.ask_photos ph where ph.call_id = c.id),
+        'replies', coalesce((select jsonb_agg(jsonb_build_object('id', r.member_id, 'kind', r.kind, 'at', r.at) order by r.at)
+                              from public.ask_replies r where r.call_id = c.id), '[]'::jsonb))
+      from public.ask_calls c, me where c.member_id = me.id and c.closed_at is null),
+    'calls', coalesce((select jsonb_agg(jsonb_build_object('id', c.id, 'member', c.member_id, 'at', c.at, 'kind', c.kind, 'note', c.note,
+        'photo', exists (select 1 from public.ask_photos ph where ph.call_id = c.id),
+        'replies', coalesce((select jsonb_agg(jsonb_build_object('id', r.member_id, 'kind', r.kind, 'at', r.at) order by r.at)
+                              from public.ask_replies r where r.call_id = c.id), '[]'::jsonb)) order by c.at desc)
+      from public.ask_calls c join public.members o on o.id = c.member_id and o.active, me
+     where c.closed_at is null and me.id = any (c.to_ids)), '[]'::jsonb),
+    'word', jsonb_build_object('set', exists (select 1 from public.scam_cfg where id = 1 and word is not null),
+                               'see', private.is_admin() or exists (select 1 from public.scam_word_viewers v, me where v.member_id = me.id)),
+    'tips', (select tips from public.scam_cfg where id = 1),
+    'viewers', case when private.is_admin()
+                 then coalesce((select jsonb_agg(v.member_id order by v.member_id) from public.scam_word_viewers v), '[]'::jsonb) end
+  ) end
+$$;
+
+revoke all on function private.ask_tell(uuid, uuid, text) from public, anon, authenticated;
+revoke execute on function public.fam_ask(), public.fam_ask_send(jsonb), public.fam_ask_more(uuid, jsonb), public.fam_ask_photo(uuid),
+  public.fam_ask_reply(uuid, text), public.fam_ask_close(uuid, text), public.fam_ask_word(), public.fam_ask_cfg(jsonb) from public, anon;
+grant execute on function public.fam_ask(), public.fam_ask_send(jsonb), public.fam_ask_more(uuid, jsonb), public.fam_ask_photo(uuid),
+  public.fam_ask_reply(uuid, text), public.fam_ask_close(uuid, text), public.fam_ask_word(), public.fam_ask_cfg(jsonb) to authenticated;
