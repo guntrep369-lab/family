@@ -823,3 +823,135 @@ test('สวัสดีตอนเช้า: เห็นเฉพาะคน
   await as('gun');
   assert.deepEqual((await M()).watch.map(w => w.id), [ids.sis]);
 });
+
+test('ขอความช่วยเหลือ: ถึงคนที่เลือก (ไม่เลือก = ทุกคน) / กดซ้ำไม่สแปม / ตอบแล้วเจ้าของเห็น / ปิด-ลบพิกัดตามเวลา', async () => {
+  const { as, q, one, err, ids, outbox } = await family();
+  const H = () => one('select public.fam_help()');
+  const help = async () => (await outbox()).filter(r => r.kind === 'help');
+  for (const w of ['gun', 'mom', 'sis']) { await as(w); await q('select public.fam_push_save($1)', [SUB(w)]); }
+
+  // คนนอก / ยังไม่อยู่ในบ้าน / แตะตารางตรง
+  await as('anon');
+  for (const f of ['fam_help()', 'fam_help_send()', "fam_care_set('[]')"]) assert.match(await err('select public.' + f), /permission denied/);
+  await as('out');
+  assert.equal(await H(), null);
+  assert.match(await err('select public.fam_help_send()'), /ยังไม่ได้อยู่ในบ้าน/);
+  await as('mom');
+  for (const t of ['public.help_calls', 'public.help_replies']) assert.match(await err('select * from ' + t), /permission denied/);
+  assert.match(await err('select private.care_people($1)', [ids.mom]), /permission denied/);
+
+  // แม่ยังไม่ได้เลือกใคร = บอกทุกคนในบ้านที่มีบัญชี
+  let h = await H();
+  assert.equal(h.chosen, false);
+  assert.deepEqual(new Set(h.to), new Set([ids.gun, ids.sis]));
+  assert.equal(h.mine, null);
+  let r = await one('select public.fam_help_send()');
+  assert.equal(r.sent, true); assert.equal(r.again, false);
+  let ob = await help();
+  assert.equal(ob.length, 2);
+  assert.deepEqual(new Set(ob.map(x => x.member_id)), new Set([ids.gun, ids.sis]));
+  for (const x of ob) { assert.match(x.body, /^แม่ขอความช่วยเหลือ/); assert.doesNotMatch(x.body, /[0-9]{2}\.[0-9]/); assert.equal(x.url, './#help'); }
+
+  // กดซ้ำภายใน 1 นาที = เรื่องเดิม ไม่แจ้งซ้ำ · เกิน 1 นาที = แจ้งซ้ำ "ยังรอ"
+  r = await one('select public.fam_help_send()');
+  assert.equal(r.sent, false); assert.equal(r.again, true);
+  assert.equal((await help()).length, 2);
+  await as('owner'); await q("update public.help_calls set pinged_at = now() - interval '2 minutes'");
+  await as('mom');
+  r = await one('select public.fam_help_send()');
+  assert.equal(r.sent, true);
+  ob = await help();
+  assert.equal(ob.length, 4);
+  assert.match(ob[3].body, /^แม่ยังรอความช่วยเหลือ/);
+  await as('owner');
+  assert.equal(await one('select count(*)::int from public.help_calls'), 1);
+
+  // ตำแหน่งครั้งเดียว (ไม่ได้เปิดแชร์ตำแหน่งก็ส่งได้) · ข้อมูลแปลกไม่รับ
+  await as('mom');
+  assert.match(await err('select public.fam_help_loc($1)', [{ lat: 'x', lng: 100 }]), /ตำแหน่งไม่ถูกต้อง/);
+  assert.match(await err('select public.fam_help_loc($1)', [{ lat: 95, lng: 100 }]), /ตำแหน่งไม่ถูกต้อง/);
+  await q('select public.fam_help_loc($1)', [{ lat: 13.75, lng: 100.5, acc: 12 }]);
+  h = await H();
+  assert.equal(h.mine.loc, true); assert.equal(h.mine.lat, undefined);   // เจ้าของไม่ต้องได้พิกัดกลับ
+  await as('gun');
+  h = await H();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].member, ids.mom); assert.equal(h.calls[0].lat, 13.75);
+  assert.match(await err('select public.fam_help_loc($1)', [{ lat: 13, lng: 100 }]), /ไม่มีเรื่องที่เปิดอยู่/);
+
+  // กันตอบ "กำลังไป" → แม่ + เบียร์ได้แจ้งเตือน · ตอบเหมือนเดิมซ้ำ = ไม่แจ้ง · เปลี่ยนเป็นโทรแล้ว = แจ้ง
+  const callId = h.calls[0].id;
+  assert.match(await err('select public.fam_help_reply($1, $2)', [callId, 'maybe']), /ไม่ถูกต้อง/);
+  const b1 = (await help()).length;
+  await as('gun');
+  await q('select public.fam_help_reply($1, $2)', [callId, 'going']);
+  await q('select public.fam_help_reply($1, $2)', [callId, 'going']);
+  ob = (await help()).slice(b1);
+  assert.equal(ob.length, 2);
+  assert.equal(ob.find(x => x.member_id === ids.mom).body, 'กันรับเรื่องแล้ว กำลังไปหาคุณ');
+  assert.equal(ob.find(x => x.member_id === ids.sis).body, 'กันกำลังไปหาแม่');
+  await as('mom');
+  h = await H();
+  assert.deepEqual(h.mine.replies.map(x => [x.id, x.kind]), [[ids.gun, 'going']]);
+  await as('sis');
+  assert.equal((await H()).calls[0].replies[0].kind, 'going');
+
+  // ปิด: คนที่ได้รับปิดแบบ "กดผิด" ไม่ได้ · แม่ยกเลิกกดผิด → ทุกคนได้แจ้งเตือน · ปิดแล้วตอบ/ปิดซ้ำไม่ได้
+  assert.match(await err('select public.fam_help_close($1, $2)', [callId, 'mistake']), /ไม่ถูกต้อง/);
+  await as('mom');
+  const b2 = (await help()).length;
+  await as('mom');
+  await q('select public.fam_help_close($1, $2)', [callId, 'mistake']);
+  ob = (await help()).slice(b2);
+  assert.deepEqual(new Set(ob.map(x => x.member_id)), new Set([ids.gun, ids.sis]));
+  assert.match(ob[0].body, /^แม่ยกเลิกแล้ว กดผิด/);
+  assert.equal((await H()).mine, null);
+  await as('owner');
+  assert.equal(await one('select count(*)::int from public.help_calls where lat is not null'), 0);   // ปิดแล้วลบพิกัดทันที
+  await as('gun');
+  assert.deepEqual((await H()).calls, []);
+  assert.match(await err('select public.fam_help_reply($1, $2)', [callId, 'called']), /ปิดไปแล้ว/);
+  assert.match(await err('select public.fam_help_close($1, $2)', [callId, 'ok']), /ปิดไปแล้ว/);
+
+  // แม่เลือกให้เบียร์คนเดียว → เรื่องใหม่ถึงเบียร์ · กันไม่เห็น ตอบไม่ได้
+  await as('mom');
+  assert.match(await err('select public.fam_care_set($1)', [[ids.mom]]), /เฉพาะคนในบ้าน/);
+  assert.match(await err('select public.fam_care_set($1)', [{ a: 1 }]), /ไม่ถูกต้อง/);
+  await q('select public.fam_care_set($1)', [[ids.sis]]);
+  h = await H();
+  assert.equal(h.chosen, true); assert.deepEqual(h.to, [ids.sis]);
+  const b3 = (await help()).length;
+  await as('mom');
+  r = await one('select public.fam_help_send()');
+  assert.deepEqual(r.to, [ids.sis]);
+  ob = (await help()).slice(b3);
+  assert.deepEqual(ob.map(x => x.member_id), [ids.sis]);
+  await as('gun');
+  assert.deepEqual((await H()).calls, []);
+  assert.match(await err('select public.fam_help_reply($1, $2)', [r.id, 'going']), /ไม่พบ/);
+  assert.match(await err('select public.fam_help_close($1, $2)', [r.id, 'ok']), /ไม่พบ/);
+
+  // เบียร์ปิด "เรียบร้อย" → แม่ได้แจ้งเตือน
+  await as('sis');
+  const b4 = (await help()).length;
+  await as('sis');
+  await q('select public.fam_help_close($1, $2)', [r.id, 'ok']);
+  ob = (await help()).slice(b4);
+  assert.deepEqual(ob.map(x => [x.member_id, x.body]), [[ids.mom, 'เบียร์ปิดเรื่องแล้ว เรียบร้อยดี']]);
+
+  // ใช้รายชื่อเดียวกับสวัสดีตอนเช้า
+  await as('mom');
+  assert.deepEqual((await one('select public.fam_morning()')).me.watchers, [ids.sis]);
+  await q('select public.fam_morning_set($1)', [{ watchers: [ids.gun, ids.sis] }]);
+  assert.deepEqual(new Set((await H()).to), new Set([ids.gun, ids.sis]));
+
+  // เปิดค้างเกิน 24 ชม. = ปิดเอง + ลบพิกัด
+  await q('select public.fam_help_send()');
+  await q('select public.fam_help_loc($1)', [{ lat: 13.7, lng: 100.4 }]);
+  await as('owner');
+  await q("update public.help_calls set at = now() - interval '25 hours', loc_at = now() - interval '25 hours' where closed_at is null");
+  await q('select private.housekeeping()');
+  assert.equal(await one("select count(*)::int from public.help_calls where closed_at is null"), 0);
+  assert.equal(await one("select count(*)::int from public.help_calls where lat is not null"), 0);
+  assert.equal(await one("select closed_how from public.help_calls order by at limit 1"), 'auto');
+});

@@ -149,6 +149,13 @@
       morningSend: function (mood) { return rpc('fam_morning_send', { p_mood: mood }); },
       morningSeen: function (member) { return rpc('fam_morning_seen', { p_member: member }); },
       morningSet: function (p) { return rpc('fam_morning_set', { p: p }); },
+      // ขอความช่วยเหลือ (C28)
+      help: function () { return rpc('fam_help'); },
+      helpSend: function () { return rpc('fam_help_send'); },
+      helpLoc: function (p) { return rpc('fam_help_loc', { p: p }); },
+      helpReply: function (call, kind) { return rpc('fam_help_reply', { p_call: call, p_kind: kind }); },
+      helpClose: function (call, how) { return rpc('fam_help_close', { p_call: call, p_how: how }); },
+      careSet: function (ids) { return rpc('fam_care_set', { p_ids: ids }); },
     };
   }
 
@@ -247,6 +254,14 @@
       return active(owner) && active(viewer) && morn().watchers.some(function (w) { return w.member_id === owner && w.watcher_id === viewer; });
     }
     function mornOn(id) { var c = morn().cfg[id]; return !!(c && c.enabled); }
+    // ขอความช่วยเหลือ (C28): รายชื่อคนที่เลือกใช้ชุดเดียวกับสวัสดีตอนเช้า · ไม่เลือกใคร = ทุกคนในบ้านที่มีบัญชี
+    function helps() { if (!D.help) { D.help = { calls: [], replies: [] }; save(); } return D.help; }
+    function careIds(id) {
+      var w = morn().watchers.filter(function (x) { return x.member_id === id && D.members.some(function (m) { return m.id === x.watcher_id && m.active && m.user_id; }); })
+        .map(function (x) { return x.watcher_id; });
+      return w.length ? w : D.members.filter(function (m) { return m.id !== id && m.active && m.user_id; }).map(function (m) { return m.id; });
+    }
+    function openCall(id) { return helps().calls.find(function (c) { return c.id === id && !c.closed_at; }); }
     function pays() {
       if (!D.pay) {
         D.pay = {};
@@ -675,6 +690,64 @@
         if (!M.checkins.some(function (x) { return x.member_id === member && x.day === day; })) return no('วันนี้ยังไม่ได้ส่งสวัสดี');
         if (!M.seen.some(function (s) { return s.member_id === member && s.day === day && s.viewer_id === me; }))
           M.seen.push({ member_id: member, day: day, viewer_id: me, at: iso() });
+        save(); return wait();
+      },
+      help: function () {
+        var me = mid(), H = helps();
+        if (!me) return wait(null);
+        var reps = function (c) { return H.replies.filter(function (r) { return r.call_id === c.id; }).map(function (r) { return { id: r.member_id, kind: r.kind, at: r.at }; }); };
+        var mine = H.calls.find(function (c) { return c.member_id === me && !c.closed_at; });
+        return wait(copy({
+          to: careIds(me), chosen: morn().watchers.some(function (w) { return w.member_id === me; }),
+          mine: mine ? { id: mine.id, at: mine.at, to: mine.to_ids, loc: mine.lat != null, acc: mine.acc, loc_at: mine.loc_at, replies: reps(mine) } : null,
+          calls: H.calls.filter(function (c) { return !c.closed_at && c.to_ids.indexOf(me) >= 0 && active(c.member_id); }).map(function (c) {
+            return { id: c.id, member: c.member_id, at: c.at, lat: c.lat, lng: c.lng, acc: c.acc, loc_at: c.loc_at,
+              place: c.lat != null && D.loc ? placeOf(c.member_id, c.lat, c.lng) : null, replies: reps(c) };
+          }),
+        }));
+      },
+      helpSend: function () {
+        var me = mid(), H = helps();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        var c = H.calls.find(function (x) { return x.member_id === me && !x.closed_at; });
+        if (c) {
+          if (Date.now() - Date.parse(c.pinged_at) < 60000) return wait({ id: c.id, to: c.to_ids, again: true, sent: false });
+          c.pinged_at = iso(); save(); return wait({ id: c.id, to: c.to_ids, again: true, sent: true });
+        }
+        c = { id: 'h' + Date.now().toString(36), member_id: me, to_ids: careIds(me), at: iso(), pinged_at: iso(), lat: null, lng: null, acc: null, loc_at: null, closed_at: null };
+        H.calls.push(c); save();
+        return wait({ id: c.id, to: c.to_ids, again: false, sent: true });
+      },
+      helpLoc: function (p) {
+        var me = mid(), c = helps().calls.find(function (x) { return x.member_id === me && !x.closed_at; });
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!p || typeof p.lat !== 'number' || typeof p.lng !== 'number' || Math.abs(p.lat) > 90 || Math.abs(p.lng) > 180) return no('ตำแหน่งไม่ถูกต้อง');
+        if (!c) return no('ไม่มีเรื่องที่เปิดอยู่');
+        c.lat = p.lat; c.lng = p.lng; c.acc = typeof p.acc === 'number' ? p.acc : null; c.loc_at = iso(); save(); return wait();
+      },
+      helpReply: function (call, kind) {
+        var me = mid(), H = helps(), c = openCall(call);
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (kind !== 'going' && kind !== 'called') return no('ข้อมูลไม่ถูกต้อง');
+        if (!c || c.to_ids.indexOf(me) < 0) return no('ไม่พบ หรือเรื่องนี้ปิดไปแล้ว');
+        var r = H.replies.find(function (x) { return x.call_id === call && x.member_id === me; });
+        if (r) { r.kind = kind; r.at = iso(); } else H.replies.push({ call_id: call, member_id: me, kind: kind, at: iso() });
+        save(); return wait();
+      },
+      helpClose: function (call, how) {
+        var me = mid(), c = openCall(call);
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!c || (c.member_id !== me && c.to_ids.indexOf(me) < 0)) return no('ไม่พบ หรือเรื่องนี้ปิดไปแล้ว');
+        if ((how !== 'ok' && how !== 'mistake') || (how === 'mistake' && c.member_id !== me)) return no('ข้อมูลไม่ถูกต้อง');
+        c.closed_at = iso(); c.closed_by = me; c.closed_how = how; c.lat = c.lng = c.acc = null; save(); return wait();
+      },
+      careSet: function (ids) {
+        var me = mid(), M = morn();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!Array.isArray(ids) || ids.some(function (i) { return i === me || !D.members.some(function (m) { return m.id === i && m.active && m.user_id; }); }))
+          return no('เลือกได้เฉพาะคนในบ้านที่มีบัญชี');
+        M.watchers = M.watchers.filter(function (w) { return w.member_id !== me; })
+          .concat(ids.filter(function (x, i, a) { return a.indexOf(x) === i; }).map(function (i) { return { member_id: me, watcher_id: i }; }));
         save(); return wait();
       },
       morningSet: function (p) {

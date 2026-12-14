@@ -163,6 +163,7 @@
       on ? pushDevice().catch(function () { return null; }) : null,
       on ? S.api.payList().catch(function () { return null; }) : null,
       on ? S.api.morning().catch(function () { return null; }) : null,
+      on ? S.api.help().catch(function () { return null; }) : null,
     ]);
     S.debts = r[0];
     S.loc = r[1] ? { me: r[1][0], list: r[1][1] } : null;
@@ -170,6 +171,7 @@
     S.pushDev = !!r[3];
     S.pay = r[4];
     S.morning = r[5];
+    S.help = r[6];
     if (r[3] && r[3].endpoint && !S.pushSynced) { S.pushSynced = true; quiet(pushRemember(r[3])); }
   }
   async function reload() {
@@ -183,6 +185,7 @@
     if (/^debt\//.test(h)) return { tab: 'debts', page: 'debt', id: h.slice(5) };
     if (h === 'debts' || h === 'me' || h === 'loc') return { tab: h, page: h };
     if (h === 'morning') return { tab: 'home', page: 'morning' };
+    if (h === 'help') return { tab: 'home', page: 'help' };
     return { tab: 'home', page: 'home' };
   }
 
@@ -199,8 +202,9 @@
     else if (r.page === 'me') html = pageMe();
     else if (r.page === 'loc') html = pageLoc();
     else if (r.page === 'morning') html = pageMorning();
+    else if (r.page === 'help') html = pageHelp();
     else html = pageHome();
-    var badge = todos().filter(function (x) { return x.t === 'ok'; }).length, asks = pings().length;
+    var badge = todos().filter(function (x) { return x.t === 'ok'; }).length + helpCalls().length, asks = pings().length;
     app.innerHTML =
       '<div class="shell">' +
       (S.api.demo ? '<div class="demo-bar">โหมดทดลอง ข้อมูลอยู่ในเครื่องนี้เท่านั้น</div>' : '') +
@@ -210,7 +214,7 @@
         var on = r.tab === t[0];
         var dot = t[0] === 'home' ? badge : t[0] === 'loc' ? asks : 0;
         return '<a class="tab' + (on ? ' on' : '') + '" href="#' + t[0] + '"' + (on ? ' aria-current="page"' : '') +
-          ' aria-label="' + t[1] + (dot ? (t[0] === 'loc' ? ' (มีคนขอตำแหน่ง ' : ' (รอยืนยัน ') + dot + ')' : '') + '">' +
+          ' aria-label="' + t[1] + (dot ? (t[0] === 'loc' ? ' (มีคนขอตำแหน่ง ' : (helpCalls().length ? ' (มีคนขอความช่วยเหลือ ' : ' (รอยืนยัน ')) + dot + ')' : '') + '">' +
           icon(t[2]) + '<span>' + t[1] + '</span>' +
           (dot ? '<span class="dot" aria-hidden="true">' + dot + '</span>' : '') + '</a>';
       }).join('') +
@@ -245,7 +249,7 @@
     await pushForget();
     try { await S.api.signOut(); } finally { S.leaving = false; }
     S.lock.wipe(); localStorage.removeItem(whoKey()); localStorage.removeItem(geoKey());
-    S.sess = null; S.info = null; S.debts = []; S.loc = null; S.geo = {}; S.push = null; S.pushDev = false; S.pushSynced = false; S.pay = null; S.morning = null;
+    S.sess = null; S.info = null; S.debts = []; S.loc = null; S.geo = {}; S.push = null; S.pushDev = false; S.pushSynced = false; S.pay = null; S.morning = null; S.help = null;
     geoSync(); pollSync();
     if (S.map) { S.map.remove(); S.map = null; S.mapEl = null; }
     if (location.hash) history.replaceState(null, '', location.pathname + location.search);
@@ -495,6 +499,7 @@
     { id: 'morning', name: 'สวัสดีตอนเช้า', art: 'art/mod-morning.svg', href: '#morning', line: morningLine },
     { id: 'debt', name: 'สมุดหนี้', art: 'art/mod-debt.webp', href: '#debts', line: debtLine },
     { id: 'loc', name: 'ตำแหน่ง', art: 'art/mod-location.webp', href: '#loc', line: locSummary },
+    { id: 'help', name: 'ขอความช่วยเหลือ', art: 'art/mod-help.svg', href: '#help', line: helpLine, simple: false },   // หน้าแรกแบบง่ายมีปุ่มแดงแทน
   ];
   function mods() { var m = me(); return MODS.filter(function (x) { return !x.on || x.on(m); }); }
   function modLink(x, big) {
@@ -560,15 +565,16 @@
   function pageHome() {
     var m = me();
     if (m.simple_home) return pageSimple();
-    return helloHtml(m) + todoSection(false) +
+    return helloHtml(m) + helpAlerts() + helpMineBar() + todoSection(false) +
       '<section class="page"><div class="page-head"><h2>ในบ้าน</h2></div>' + mods().map(function (x) { return modLink(x, false); }).join('') + '</section>';
   }
 
   /* หน้าแรกแบบง่าย (สำหรับผู้ใหญ่ในบ้าน) — ต้องทำ · โมดูลปุ่มใหญ่ · โทรหา */
   function pageSimple() {
     var m = me();
-    return '<div class="simple">' + helloHtml(m) + morningHero() + todoSection(true) +
-      '<section class="page">' + mods().map(function (x) { return modLink(x, true); }).join('') + '</section>' +
+    return '<div class="simple">' + helloHtml(m) + helpAlerts() + helpMineBar() + morningHero() + todoSection(true) +
+      '<section class="page">' + mods().filter(function (x) { return x.simple !== false; }).map(function (x) { return modLink(x, true); }).join('') + '</section>' +
+      (S.help && !S.help.mine ? '<section class="page">' + sosBtn() + '</section>' : '') +
       callSection() +
       '<p class="simple-foot"><a class="btn quiet" href="#me">ตั้งค่าหน้าตาแอป</a></p></div>';
   }
@@ -716,6 +722,7 @@
       '<fieldset class="checks"><legend>ให้ใครรู้ว่าคุณส่งแล้ว</legend>' + (ppl.length ? ppl.map(function (x) {
         return '<label class="check"><input type="checkbox" name="w" value="' + esc(x.id) + '"' + (sel.indexOf(x.id) >= 0 ? ' checked' : '') + '><span>' + esc(x.name) + '</span></label>';
       }).join('') : '<p class="muted small">ยังไม่มีคนในบ้านที่มีบัญชี ชวนลูก ๆ เข้าแอปก่อน</p>') + '</fieldset>' +
+      '<p class="hint">รายชื่อนี้ใช้กับปุ่ม "ขอความช่วยเหลือ" ด้วย</p>' +
       '<label class="field"><span>เตือนฉันถ้ายังไม่ส่งภายใน</span><select class="input" name="remind">' +
       rem.map(function (v) { return opt(v, mm.remind_at); }).join('') + '</select></label>' +
       '<label class="field"><span>บอกคนที่เลือก ถ้ายังเงียบถึง</span><select class="input" name="alert">' + opt('', mm.alert_at || '', 'ไม่ต้องบอก') +
@@ -738,6 +745,135 @@
       alt: function () { return 'การ์ดสวัสดีวัน' + dayName(day) + ' จาก ' + name; },
       mount: function (el, build) { el.querySelector('[data-x=reroll]').addEventListener('click', function () { build(++v); }); },
     });
+  }
+
+  /* ── ขอความช่วยเหลือ (C28) ────────────────────────────────────────────────
+   * ปุ่มแดง: กดค้าง 2 วินาที = ส่งเลย · แตะสั้น = หน้ายืนยัน (กันกดพลาดในกระเป๋า)
+   * ส่งแล้วหาตำแหน่งครั้งเดียวแนบไป (แม้ไม่ได้เปิดแชร์ตำแหน่ง) · ผู้รับ = คนที่เลือก (ชุดเดียวกับสวัสดีตอนเช้า) ไม่เลือก = ทุกคน
+   * ไม่ใช่ระบบฉุกเฉิน: ปุ่มโทร 1669 อยู่ในหน้าเสมอ */
+  var HOLD_MS = 2000;
+  var REPLY = { going: 'กำลังไป', called: 'โทรหาแล้ว' };
+  function helpCalls() { return (S.help && S.help.calls) || []; }
+  async function helpLoad() { S.help = await S.api.help(); }
+  function helpLine() {
+    if (!S.help) return 'บอกคนในบ้านทันทีเมื่อต้องการคนช่วย';
+    if (S.help.mine) return 'ส่งแล้ว ' + hm(S.help.mine.at) + ' · รอคนตอบ';
+    if (helpCalls().length) return 'มีคนขอความช่วยเหลือ';
+    return S.help.to.length ? 'กดแล้วบอก ' + esc(names(S.help.to)) + ' ทันที' : 'ยังไม่มีคนในบ้านที่มีบัญชี';
+  }
+  function sosBtn() {
+    return '<button class="sos" type="button" data-act="help-ask" data-hold><span class="sos-fill" aria-hidden="true"></span>' +
+      '<span class="sos-t"><b>' + icon('bell') + 'ขอความช่วยเหลือ</b><small>กดค้าง 2 วินาที หรือแตะแล้วยืนยัน</small></span></button>';
+  }
+  function repliesText(list) {
+    return (list || []).map(function (r) { return '<b>' + esc(member(r.id).name) + '</b> ' + REPLY[r.kind] + ' ' + hm(r.at); }).join('<br>');
+  }
+  // แถบแดงบนสุดของหน้าบ้าน (และหน้าขอความช่วยเหลือ) เมื่อมีคนขอให้เราช่วย
+  function helpAlerts() {
+    var mine = me().id;
+    return helpCalls().map(function (c) {
+      var m = member(c.member), n = esc(m.name), my = (c.replies || []).find(function (r) { return r.id === mine; });
+      var loc = c.lat != null
+        ? (c.place ? esc(atPlace(c.place)) + ' · ' : '') + (c.acc ? 'แม่นยำ ~' + fmtM(c.acc) + ' · ' : '') +
+          '<a href="' + gmaps(c.lat, c.lng) + '" target="_blank" rel="noopener">เปิดแผนที่</a>'
+        : 'ยังไม่ได้ตำแหน่ง';
+      var rb = function (k) {
+        return '<button class="btn small' + (my && my.kind === k ? ' on' : '') + '" data-act="help-reply" data-id="' + esc(c.id) + '" data-k="' + k + '"' +
+          (my && my.kind === k ? ' aria-pressed="true"' : ' aria-pressed="false"') + '>' + REPLY[k] + '</button>';
+      };
+      return '<section class="help-alert" role="alert"><div class="ha-head">' + icon('bell') + '<div><b>' + n + 'ขอความช่วยเหลือ</b>' +
+        '<small>' + hm(c.at) + ' · ' + ago(c.at) + '</small></div></div>' +
+        '<p class="ha-loc">' + icon('pin') + '<span>' + loc + '</span></p>' +
+        ((c.replies || []).length ? '<p class="ha-rep">' + repliesText(c.replies) + '</p>' : '<p class="ha-rep">ยังไม่มีใครตอบ</p>') +
+        '<div class="ha-acts">' + (m.phone ? '<a class="btn primary-red" href="tel:' + esc(m.phone) + '">' + icon('phone') + 'โทรหา' + n + '</a>' : '') +
+        rb('going') + rb('called') +
+        '<button class="btn small quiet" data-act="help-close" data-id="' + esc(c.id) + '" data-how="ok">เรียบร้อยแล้ว</button></div></section>';
+    }).join('');
+  }
+  // แถบของเราเอง (ส่งแล้ว รอคนตอบ) บนหน้าบ้าน
+  function helpMineBar() {
+    var x = S.help && S.help.mine;
+    if (!x || route().page === 'help') return '';
+    return '<a class="help-bar" href="#help">' + icon('bell') + '<span><b>คุณขอความช่วยเหลืออยู่ ' + hm(x.at) + '</b><small>' +
+      (x.replies.length ? x.replies.map(function (r) { return esc(member(r.id).name) + ' ' + REPLY[r.kind]; }).join(' · ') : 'ยังไม่มีใครตอบ แตะเพื่อดู') +
+      '</small></span>' + icon('chev', 'chev') + '</a>';
+  }
+  function pageHelp() {
+    var h = '<div class="page-head"><h1>ขอความช่วยเหลือ</h1></div>', H = S.help;
+    if (!H) {
+      return h + '<section class="page empty"><h2>เปิดไม่ได้</h2><p>ต่อเน็ตไม่ได้ หรือระบบยังไม่พร้อม · เรื่องด่วนโทร 1669</p>' +
+        '<button class="btn primary" data-act="help-refresh">ลองใหม่</button></section>' + sos1669();
+    }
+    h += helpAlerts();
+    var x = H.mine;
+    if (x) {
+      var loc = x.loc ? 'ส่งตำแหน่งแล้ว' + (x.acc ? ' (แม่นยำ ~' + fmtM(x.acc) + ')' : '')
+        : S.helpLoc === 'wait' ? 'กำลังหาตำแหน่ง…'
+        : S.helpLoc === 'denied' ? 'ส่งตำแหน่งไม่ได้ เครื่องนี้ไม่ได้อนุญาตตำแหน่ง'
+        : S.helpLoc === 'fail' ? 'หาตำแหน่งไม่เจอ' : 'ยังไม่ได้ส่งตำแหน่ง';
+      h += '<section class="page help-mine" role="status"><h2>ส่งแล้ว ' + hm(x.at) + '</h2>' +
+        '<p>' + (x.to.length ? 'บอก' + esc(names(x.to)) + 'แล้ว' : 'ยังไม่มีใครในบ้านที่มีบัญชี โทร 1669 หรือโทรหาคนในบ้าน') + '</p>' +
+        '<p class="ha-loc">' + icon('pin') + '<span>' + loc + '</span>' +
+        (!x.loc && S.helpLoc !== 'wait' ? ' <button class="btn small" data-act="help-locate">ส่งตำแหน่ง</button>' : '') + '</p>' +
+        '<div class="help-reps">' + (x.replies.length ? repliesText(x.replies) : '<span class="muted">ยังไม่มีใครตอบ</span>') + '</div>' +
+        '<div class="btn-row"><button class="btn primary" data-act="help-close" data-id="' + esc(x.id) + '" data-how="ok">เรียบร้อยแล้ว</button>' +
+        '<button class="btn" data-act="help-again">เตือนซ้ำ</button></div>' +
+        '<div class="btn-row" style="margin-top:8px"><button class="btn quiet danger" data-act="help-close" data-id="' + esc(x.id) + '" data-how="mistake">ยกเลิก กดผิด</button></div></section>';
+    } else {
+      h += '<section class="page">' + sosBtn() + '<p class="muted small" style="margin-top:10px">' +
+        (H.to.length ? 'จะบอก <b>' + esc(names(H.to)) + '</b> ทันที พร้อมตำแหน่งตอนนี้ครั้งเดียว' : 'ยังไม่มีคนในบ้านที่มีบัญชี กดแล้วจะไม่มีใครได้รับ โทร 1669 หรือโทรหาคนในบ้านแทน') + '</p></section>';
+    }
+    h += sos1669() + careSection();
+    h += '<p class="muted small help-note">ปุ่มนี้ทำงานเมื่อกดเองเท่านั้น ไม่รู้เองว่าล้ม · ไม่แทน 1669 · คนที่ได้รับเห็นตำแหน่งจนกว่าจะปิดเรื่อง (ไม่เกิน 24 ชม.) แล้วลบทันที</p>';
+    return h;
+  }
+  function sos1669() {
+    var mine = me().id, ppl = members().filter(function (m) { return m.id !== mine && m.active && m.phone; });
+    return '<section class="page"><div class="calls"><a class="call c1669" href="tel:1669">' + icon('phone') +
+      '<span>โทร 1669<small>เจ็บป่วยฉุกเฉิน เรียกรถพยาบาล</small></span></a>' +
+      ppl.map(function (m) { return '<a class="call" href="tel:' + esc(m.phone) + '">' + icon('phone') + '<span>โทรหา ' + esc(m.name) + '<small>' + phoneText(m.phone) + '</small></span></a>'; }).join('') +
+      '</div></section>';
+  }
+  function careSection() {
+    var mine = me().id, ppl = members().filter(function (x) { return x.id !== mine && x.active && x.linked; });
+    var sel = S.help.chosen ? S.help.to : [];
+    return '<section class="page"><details class="m-details"><summary><h2>คนที่จะได้รับ</h2>' + icon('chev', 'chev') + '</summary>' +
+      '<form id="care-form" class="m-set" novalidate><fieldset class="checks"><legend>บอกใครเมื่อกดขอความช่วยเหลือ</legend>' +
+      (ppl.length ? ppl.map(function (x) {
+        return '<label class="check"><input type="checkbox" name="w" value="' + esc(x.id) + '"' + (sel.indexOf(x.id) >= 0 ? ' checked' : '') + '><span>' + esc(x.name) + '</span></label>';
+      }).join('') : '<p class="muted small">ยังไม่มีคนในบ้านที่มีบัญชี</p>') + '</fieldset>' +
+      '<p class="hint">ไม่ติ๊กใครเลย = บอกทุกคนในบ้าน · รายชื่อนี้ชุดเดียวกับ "สวัสดีตอนเช้า"</p>' +
+      '<p class="err" role="alert"></p><div class="btn-row"><button class="btn primary" type="submit">บันทึก</button></div></form></details></section>';
+  }
+  function helpAsk() {
+    var to = S.help ? S.help.to : [];
+    openSheet('ขอความช่วยเหลือ', '<p style="margin-top:8px">' + (to.length ? 'จะบอก <b>' + esc(names(to)) + '</b> ทันที พร้อมตำแหน่งตอนนี้' : 'ยังไม่มีคนในบ้านที่มีบัญชี') + '</p>' +
+      '<div class="btn-row" style="margin-top:14px"><button class="btn primary-red big" type="button" data-x="go">' + icon('bell') + 'ส่งเลย</button>' +
+      '<button class="btn quiet" type="button" data-x="no">ไม่ส่ง</button></div>' +
+      '<p class="muted small" style="margin-top:12px">เจ็บป่วยฉุกเฉิน <a href="tel:1669">โทร 1669</a></p>', function (el) {
+      el.querySelector('[data-x=go]').addEventListener('click', function (e) { quiet(helpGo(e.currentTarget)); });
+      el.querySelector('[data-x=no]').addEventListener('click', closeSheet);
+    });
+  }
+  async function helpGo(btn) {
+    return busy(btn && btn.isConnected ? btn : null, async function () {
+      var r = await S.api.helpSend();
+      closeSheet();
+      if (r.sent && !r.again) S.helpLoc = null;
+      await helpLoad();
+      if (location.hash !== '#help') location.hash = '#help'; else render();
+      toast(!r.to.length ? 'ส่งแล้ว แต่ยังไม่มีใครในบ้านที่มีบัญชี โทร 1669 หรือโทรหาคนในบ้าน'
+        : !r.sent ? 'เพิ่งส่งไปเมื่อสักครู่ รอคนตอบก่อน' : r.again ? 'เตือนซ้ำแล้ว' : 'ส่งแล้ว บอก' + names(r.to) + 'แล้ว', !r.to.length);
+      if (!S.help.mine.loc && S.helpLoc !== 'wait') helpLocate();
+    });
+  }
+  function helpLocate() {
+    if (!navigator.geolocation) { S.helpLoc = 'fail'; return render(); }
+    S.helpLoc = 'wait'; render();
+    navigator.geolocation.getCurrentPosition(function (p) {
+      quiet(S.api.helpLoc({ lat: p.coords.latitude, lng: p.coords.longitude, acc: Math.round(p.coords.accuracy) })
+        .then(function () { S.helpLoc = 'ok'; return helpLoad(); }).then(render, function (e) { S.helpLoc = 'fail'; render(); throw e; }));
+    }, function (e) { S.helpLoc = e && e.code === 1 ? 'denied' : 'fail'; render(); }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 });
   }
 
   /* ในหน้า "ฉัน": ตั้งหน้าตาของตัวเอง + เบอร์โทร */
@@ -1306,6 +1442,20 @@
     var want = !!(S.sess && !S.pin && route().page === 'loc' && document.visibilityState === 'visible');
     if (want && !S.poll) S.poll = setInterval(function () { quiet(locLoad().then(paintLocLive)); }, 15000);
     else if (!want && S.poll) { clearInterval(S.poll); S.poll = null; }
+    // ขอความช่วยเหลือ: มีเรื่องเปิดอยู่ = ดูทุก 15 วินาที · ปกติ = ทุก 1 นาที (แจ้งเตือนในเครื่องเป็นทางหลัก)
+    var live = !!(S.help && (S.help.mine || S.help.calls.length));
+    var every = S.sess && !S.pin && S.info && S.info.me && document.visibilityState === 'visible' ? (live ? 15000 : 60000) : 0;
+    if (S.hpoll && S.hpollMs !== every) { clearInterval(S.hpoll); S.hpoll = null; }
+    if (every && !S.hpoll) { S.hpollMs = every; S.hpoll = setInterval(helpTick, every); }
+  }
+  function helpTick() {
+    var was = JSON.stringify(S.help);
+    quiet(helpLoad().then(function () {
+      if (JSON.stringify(S.help) === was || sheet.open) return pollSync();
+      var a = document.activeElement;
+      if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return pollSync();   // กำลังพิมพ์อยู่ ไม่วาดทับ
+      render();
+    }));
   }
   function paintLocLive() {
     var b = $('#loc-body');
@@ -2358,6 +2508,24 @@
         return render();
       }
       case 'loc-refresh': return busy(btn, async function () { await locLoad(); render(); });
+      case 'help-refresh': return busy(btn, async function () { await helpLoad(); render(); });
+      case 'help-ask':
+        if (btn.dataset.fired) { delete btn.dataset.fired; return; }   // กดค้างส่งไปแล้ว
+        return helpAsk();
+      case 'help-again': return helpGo(btn);
+      case 'help-locate': return helpLocate();
+      case 'help-reply': return busy(btn, async function () {
+        await S.api.helpReply(id, btn.dataset.k); await helpLoad(); render();
+        toast('บอกทุกคนแล้วว่าคุณ' + REPLY[btn.dataset.k]);
+      });
+      case 'help-close': {
+        var how = btn.dataset.how;
+        if (how === 'ok' && !confirm('ปิดเรื่องนี้ว่าเรียบร้อยแล้ว? ตำแหน่งที่ส่งมาจะถูกลบ')) return;
+        return busy(btn, async function () {
+          await S.api.helpClose(id, how); await helpLoad(); render();
+          toast(how === 'mistake' ? 'ยกเลิกแล้ว บอกทุกคนว่ากดผิด' : 'ปิดเรื่องแล้ว บอกทุกคนแล้ว');
+        });
+      }
       case 'morning-refresh': return busy(btn, async function () { await mornLoad(); render(); });
       case 'morning-send': return busy(btn, async function () {
         var was = mornMe() && mornMe().today;
@@ -2432,6 +2600,35 @@
         : (on ? 'เปิดหน้าแรกแบบง่ายแล้ว กด "บ้าน" เพื่อดู' : 'กลับเป็นหน้าแรกแบบเต็มแล้ว'));
     }).catch(function (x) { t.checked = !on; t.disabled = false; toast(G.FamData.thaiError(x), true); });
   });
+  // คนที่จะได้รับเมื่อขอความช่วยเหลือ
+  document.addEventListener('submit', function (e) {
+    var f = e.target;
+    if (!f || f.id !== 'care-form') return;
+    e.preventDefault();
+    var btn = f.querySelector('[type=submit]'), ids = [].slice.call(f.querySelectorAll('[name=w]:checked')).map(function (x) { return x.value; });
+    quiet(busy(btn, async function () {
+      await S.api.careSet(ids); await Promise.all([helpLoad(), S.api.morning().then(function (m) { S.morning = m; })]); render();
+      toast(ids.length ? 'บันทึกแล้ว' : 'บันทึกแล้ว จะบอกทุกคนในบ้าน');
+    }));
+  });
+  // ปุ่มแดง: กดค้าง 2 วินาที = ส่งเลย (ปล่อยก่อน / เลื่อนนิ้ว = ยกเลิก)
+  function holdStop() { if (S.hold) { clearTimeout(S.hold.t); S.hold.b.classList.remove('holding'); S.hold = null; } }
+  document.addEventListener('pointerdown', function (e) {
+    var b = e.target.closest && e.target.closest('[data-hold]');
+    if (!b || b.disabled || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    holdStop();
+    b.classList.add('holding');
+    S.hold = { b: b, t: setTimeout(function () {
+      S.hold = null; b.classList.remove('holding'); b.dataset.fired = '1';
+      if (navigator.vibrate) navigator.vibrate(200);
+      quiet(helpGo(b));
+    }, HOLD_MS) };
+  });
+  ['pointerup', 'pointercancel'].forEach(function (t) { document.addEventListener(t, holdStop); });
+  document.addEventListener('pointerout', function (e) {
+    if (S.hold && e.target.closest && e.target.closest('[data-hold]') === S.hold.b && !(e.relatedTarget && S.hold.b.contains(e.relatedTarget))) holdStop();
+  });
+  document.addEventListener('contextmenu', function (e) { if (e.target.closest && e.target.closest('[data-hold]')) e.preventDefault(); });
   // ตั้งค่าสวัสดีตอนเช้า
   document.addEventListener('submit', function (e) {
     var f = e.target;

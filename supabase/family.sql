@@ -612,7 +612,7 @@ create table if not exists public.member_prefs (
 create table if not exists public.push_outbox (
   id        bigint generated always as identity primary key,
   member_id uuid not null references public.members (id) on delete cascade,
-  kind      text not null check (kind in ('debt', 'loc', 'family', 'test')),
+  kind      text not null check (kind in ('debt', 'loc', 'family', 'test', 'help')),
   title     text not null,
   body      text not null,
   url       text not null default './',
@@ -622,6 +622,9 @@ create table if not exists public.push_outbox (
   tries     smallint not null default 0
 );
 create index if not exists push_outbox_unsent on public.push_outbox (id) where sent_at is null;
+-- ฐานข้อมูลเดิม: เพิ่มชนิด help (ขอความช่วยเหลือ C28) ให้กฎเดิม
+alter table public.push_outbox drop constraint if exists push_outbox_kind_check;
+alter table public.push_outbox add constraint push_outbox_kind_check check (kind in ('debt', 'loc', 'family', 'test', 'help'));
 create index if not exists push_outbox_member on public.push_outbox (member_id, at);
 
 create table if not exists private.push_config (
@@ -870,6 +873,10 @@ begin
   delete from public.checkins where day < private.bkk_day() - 90;          -- สวัสดีตอนเช้า (C7) เก็บ 90 วัน
   delete from public.checkin_seen where day < private.bkk_day() - 90;
   perform private.morning_tick();                                          -- เตือนคนที่ยังไม่ส่งสวัสดี
+  -- ขอความช่วยเหลือ (C28): เปิดค้างเกิน 24 ชม. = ปิดเอง · ตำแหน่งลบหลัง 24 ชม. (กฎเดียวกับ C24) · ประวัติเก็บ 90 วัน
+  update public.help_calls set closed_at = now(), closed_how = 'auto', lat = null, lng = null, acc = null where closed_at is null and at < now() - interval '24 hours';
+  update public.help_calls set lat = null, lng = null, acc = null where lat is not null and coalesce(loc_at, at) < now() - interval '24 hours';
+  delete from public.help_calls where at < now() - interval '90 days';
   if exists (select 1 from public.push_outbox where sent_at is null and tries < 3 and at > now() - interval '1 day') then
     perform private.push_kick();
   end if;
@@ -1274,12 +1281,28 @@ begin
   end if;
 end $$;
 
+-- บันทึกรายชื่อคนที่เลือก (ใช้ร่วมกัน: สวัสดีตอนเช้า C7 + ขอความช่วยเหลือ C28)
+create or replace function private.care_save(p_me uuid, p_ids jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_ids uuid[];
+begin
+  if p_ids is null or jsonb_typeof(p_ids) <> 'array' or jsonb_array_length(p_ids) > 20 then
+    raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001';
+  end if;
+  select coalesce(array_agg(distinct x::uuid), '{}') into v_ids from jsonb_array_elements_text(p_ids) x;
+  if exists (select 1 from unnest(v_ids) i where i = p_me
+                or not exists (select 1 from public.members m where m.id = i and m.active and m.user_id is not null)) then
+    raise exception 'เลือกได้เฉพาะคนในบ้านที่มีบัญชี' using errcode = 'P0001';
+  end if;
+  delete from public.care_watchers where member_id = p_me and watcher_id <> all (v_ids);
+  insert into public.care_watchers (member_id, watcher_id) select p_me, i from unnest(v_ids) i on conflict do nothing;
+end $$;
+
 -- ตั้งค่าของตัวเอง p: {on?, remind_at?: 'HH:MM', alert_at?: 'HH:MM' | null, watchers?: [member id]}
 create or replace function public.fam_morning_set(p jsonb) returns void
 language plpgsql security definer set search_path = '' as $$
 declare
   v_me uuid := private.my_mid();
-  v_ids uuid[];
   v_rem time;
   v_alert time;
 begin
@@ -1297,18 +1320,7 @@ begin
     reminded_on = case when (now() at time zone 'Asia/Bangkok')::time >= v_rem then private.bkk_day() else reminded_on end,
     alerted_on = case when v_alert is not null and (now() at time zone 'Asia/Bangkok')::time >= v_alert then private.bkk_day() else alerted_on end
   where member_id = v_me;
-  if p ? 'watchers' then
-    if jsonb_typeof(p -> 'watchers') <> 'array' or jsonb_array_length(p -> 'watchers') > 20 then
-      raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001';
-    end if;
-    select coalesce(array_agg(distinct x::uuid), '{}') into v_ids from jsonb_array_elements_text(p -> 'watchers') x;
-    if exists (select 1 from unnest(v_ids) i where i = v_me
-                  or not exists (select 1 from public.members m where m.id = i and m.active and m.user_id is not null)) then
-      raise exception 'เลือกได้เฉพาะคนในบ้านที่มีบัญชี' using errcode = 'P0001';
-    end if;
-    delete from public.care_watchers where member_id = v_me and watcher_id <> all (v_ids);
-    insert into public.care_watchers (member_id, watcher_id) select v_me, i from unnest(v_ids) i on conflict do nothing;
-  end if;
+  if p ? 'watchers' then perform private.care_save(v_me, p -> 'watchers'); end if;
 end $$;
 
 -- ของฉัน + คนที่เลือกให้ฉันรู้ (14 วันล่าสุด)
@@ -1364,3 +1376,187 @@ end $$;
 revoke all on function private.bkk_day(timestamptz), private.is_watcher(uuid, uuid), private.morning_tick(timestamptz) from public, anon, authenticated;
 revoke execute on function public.fam_morning_send(text), public.fam_morning_seen(uuid), public.fam_morning_set(jsonb), public.fam_morning() from public, anon;
 grant execute on function public.fam_morning_send(text), public.fam_morning_seen(uuid), public.fam_morning_set(jsonb), public.fam_morning() to authenticated;
+
+-- ════════════════════════════════════════════════════════════════════════════
+--  ขอความช่วยเหลือ (C28) — ปุ่มแดง กดค้าง 2 วินาที / กดแล้วยืนยัน
+--  • บอกคนที่เลือกไว้ (care_watchers ชุดเดียวกับ C7) ทันที · ยังไม่ได้เลือกใคร = ทุกคนในบ้านที่มีบัญชี
+--    (เรื่องด่วน ต้องถึงใครสักคน) · รายชื่อผู้รับจดไว้ตอนกด (to_ids) เปลี่ยนรายชื่อทีหลังไม่ทำให้คนอื่นเห็นย้อนหลัง
+--  • ส่งตำแหน่งครั้งเดียวกับเรื่องนี้ แม้ไม่ได้เปิดแชร์ตำแหน่งไว้ · ปิดเรื่องแล้วลบพิกัดทันที (ค้างไม่เกิน 24 ชม.)
+--  • แจ้งเตือน: "แม่ขอความช่วยเหลือ เปิดแอปดูด่วน" ไม่มีพิกัด (เปิดแอปถึงเห็น) · ส่งแบบด่วน (kind help)
+--  • ไม่ใช่ระบบฉุกเฉิน ไม่ตรวจจับการล้ม · หน้าแอปมีปุ่มโทร 1669
+-- ════════════════════════════════════════════════════════════════════════════
+create table if not exists public.help_calls (
+  id         uuid primary key default gen_random_uuid(),
+  member_id  uuid not null references public.members (id) on delete cascade,
+  to_ids     uuid[] not null default '{}',
+  at         timestamptz not null default now(),
+  pinged_at  timestamptz not null default now(),
+  lat        double precision check (lat between -90 and 90),
+  lng        double precision check (lng between -180 and 180),
+  acc        real check (acc is null or acc between 0 and 100000),
+  loc_at     timestamptz,
+  closed_at  timestamptz,
+  closed_by  uuid references public.members (id) on delete set null,
+  closed_how text check (closed_how in ('ok', 'mistake', 'auto'))
+);
+create unique index if not exists help_calls_one_open on public.help_calls (member_id) where closed_at is null;
+create index if not exists help_calls_member on public.help_calls (member_id);
+create index if not exists help_calls_closed_by on public.help_calls (closed_by);
+
+create table if not exists public.help_replies (
+  call_id   uuid not null references public.help_calls (id) on delete cascade,
+  member_id uuid not null references public.members (id) on delete cascade,
+  kind      text not null check (kind in ('going', 'called')),
+  at        timestamptz not null default now(),
+  primary key (call_id, member_id)
+);
+create index if not exists help_replies_member on public.help_replies (member_id);
+
+alter table public.help_calls enable row level security;
+alter table public.help_replies enable row level security;
+revoke all on public.help_calls, public.help_replies from anon, authenticated;
+
+-- คนที่จะได้รับเรื่อง: คนที่เลือกไว้ที่ยังใช้งาน · ไม่มี = ทุกคนในบ้านที่มีบัญชี
+create or replace function private.care_people(p_member uuid) returns uuid[]
+language sql stable security definer set search_path = '' as $$
+  select coalesce(
+    (select array_agg(w.watcher_id order by w.watcher_id) from public.care_watchers w
+       join public.members m on m.id = w.watcher_id and m.active and m.user_id is not null
+      where w.member_id = p_member),
+    (select array_agg(m.id order by m.id) from public.members m
+      where m.id <> p_member and m.active and m.user_id is not null),
+    '{}'::uuid[])
+$$;
+
+-- แจ้งทุกคนในเรื่อง ยกเว้น p_skip
+create or replace function private.help_tell(p_call uuid, p_skip uuid, p_body text) returns void
+language plpgsql security definer set search_path = '' as $$
+declare c public.help_calls;
+begin
+  select * into c from public.help_calls where id = p_call;
+  perform private.notify(x, 'help', p_body, './#help', 'help-' || c.id)
+     from unnest(array_append(c.to_ids, c.member_id)) x where x is distinct from p_skip;
+end $$;
+
+-- กดขอความช่วยเหลือ: มีเรื่องเปิดอยู่แล้ว = เตือนซ้ำ (ห่างกันอย่างน้อย 1 นาที) ไม่สร้างใหม่
+create or replace function public.fam_help_send() returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_me uuid := private.my_mid();
+  c public.help_calls;
+  v_name text;
+  v_new boolean := false;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  insert into public.help_calls (member_id, to_ids) values (v_me, private.care_people(v_me))
+  on conflict (member_id) where closed_at is null do nothing
+  returning * into c;
+  v_new := c.id is not null;
+  if not v_new then
+    select * into c from public.help_calls where member_id = v_me and closed_at is null;
+    if c.pinged_at > now() - interval '1 minute' then
+      return jsonb_build_object('id', c.id, 'to', to_jsonb(c.to_ids), 'again', true, 'sent', false);
+    end if;
+    update public.help_calls set pinged_at = now(),
+      to_ids = array(select distinct x from unnest(c.to_ids || private.care_people(v_me)) x order by x)
+    where id = c.id returning * into c;
+  end if;
+  select name into v_name from public.members where id = v_me;
+  perform private.notify(x, 'help', v_name || case when v_new then 'ขอความช่วยเหลือ เปิดแอปดูด่วน' else 'ยังรอความช่วยเหลือ เปิดแอปดูด่วน' end,
+                         './#help', 'help-' || c.id)
+     from unnest(c.to_ids) x;
+  return jsonb_build_object('id', c.id, 'to', to_jsonb(c.to_ids), 'again', not v_new, 'sent', true);
+end $$;
+
+-- แนบตำแหน่งกับเรื่องที่เปิดอยู่ของตัวเอง p: {lat, lng, acc?}
+create or replace function public.fam_help_loc(p jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid(); v_lat float8; v_lng float8; v_acc real;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if p is null or jsonb_typeof(p) <> 'object' or jsonb_typeof(p -> 'lat') <> 'number' or jsonb_typeof(p -> 'lng') <> 'number' then
+    raise exception 'ตำแหน่งไม่ถูกต้อง' using errcode = 'P0001';
+  end if;
+  v_lat := (p ->> 'lat')::float8; v_lng := (p ->> 'lng')::float8;
+  v_acc := case when jsonb_typeof(p -> 'acc') = 'number' then least((p ->> 'acc')::real, 100000) end;
+  if v_lat not between -90 and 90 or v_lng not between -180 and 180 then raise exception 'ตำแหน่งไม่ถูกต้อง' using errcode = 'P0001'; end if;
+  update public.help_calls set lat = v_lat, lng = v_lng, acc = v_acc, loc_at = now()
+   where member_id = v_me and closed_at is null;
+  if not found then raise exception 'ไม่มีเรื่องที่เปิดอยู่' using errcode = 'P0001'; end if;
+end $$;
+
+-- คนที่ได้รับเรื่องตอบ: going = กำลังไป · called = โทรหาแล้ว (ตอบซ้ำแบบเดิม = ไม่แจ้งซ้ำ)
+create or replace function public.fam_help_reply(p_call uuid, p_kind text) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid(); c public.help_calls; v_old text; v_me_name text; v_who text;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if coalesce(p_kind, '') not in ('going', 'called') then raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001'; end if;
+  select * into c from public.help_calls where id = p_call and closed_at is null and v_me = any (to_ids);
+  if not found then raise exception 'ไม่พบ หรือเรื่องนี้ปิดไปแล้ว' using errcode = 'P0001'; end if;
+  select kind into v_old from public.help_replies where call_id = c.id and member_id = v_me;
+  insert into public.help_replies (call_id, member_id, kind) values (c.id, v_me, p_kind)
+  on conflict (call_id, member_id) do update set kind = excluded.kind, at = now();
+  if v_old is distinct from p_kind then
+    select name into v_me_name from public.members where id = v_me;
+    select name into v_who from public.members where id = c.member_id;
+    perform private.notify(c.member_id, 'help', v_me_name || case when p_kind = 'going' then 'รับเรื่องแล้ว กำลังไปหาคุณ' else 'รับเรื่องแล้ว โทรหาคุณแล้ว' end,
+                           './#help', 'help-' || c.id);
+    perform private.notify(x, 'help', v_me_name || case when p_kind = 'going' then 'กำลังไปหา' || v_who else 'โทรหา' || v_who || 'แล้ว' end,
+                           './#help', 'help-' || c.id)
+       from unnest(c.to_ids) x where x <> v_me;
+  end if;
+end $$;
+
+-- ปิดเรื่อง: เจ้าของ ok / mistake (กดผิด) · คนที่ได้รับเรื่อง ok เท่านั้น
+create or replace function public.fam_help_close(p_call uuid, p_how text) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid(); c public.help_calls; v_me_name text;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  select * into c from public.help_calls where id = p_call and closed_at is null and (member_id = v_me or v_me = any (to_ids));
+  if not found then raise exception 'ไม่พบ หรือเรื่องนี้ปิดไปแล้ว' using errcode = 'P0001'; end if;
+  if coalesce(p_how, '') not in ('ok', 'mistake') or (p_how = 'mistake' and c.member_id <> v_me) then
+    raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001';
+  end if;
+  update public.help_calls set closed_at = now(), closed_by = v_me, closed_how = p_how, lat = null, lng = null, acc = null where id = c.id;   -- ปิดแล้วลบพิกัดทันที
+  select name into v_me_name from public.members where id = v_me;
+  perform private.help_tell(c.id, v_me, case
+    when p_how = 'mistake' then v_me_name || 'ยกเลิกแล้ว กดผิด ไม่เป็นไร'
+    when c.member_id = v_me then v_me_name || 'บอกว่าเรียบร้อยแล้ว ไม่ต้องห่วง'
+    else v_me_name || 'ปิดเรื่องแล้ว เรียบร้อยดี' end);
+end $$;
+
+-- ตั้งรายชื่อคนที่เลือก (ใช้ร่วมกับสวัสดีตอนเช้า)
+create or replace function public.fam_care_set(p_ids jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid();
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  perform private.care_save(v_me, p_ids);
+end $$;
+
+-- ของฉัน (เรื่องที่เปิดอยู่ + ใครตอบ) · เรื่องของคนอื่นที่ส่งถึงฉัน (พิกัด + ชื่อที่ประจำ) · รายชื่อผู้รับตอนนี้
+create or replace function public.fam_help() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  with me as (select private.my_mid() as id)
+  select case when (select id from me) is null then null else jsonb_build_object(
+    'to', to_jsonb(private.care_people((select id from me))),
+    'chosen', exists (select 1 from public.care_watchers w, me where w.member_id = me.id),
+    'mine', (select jsonb_build_object('id', c.id, 'at', c.at, 'to', to_jsonb(c.to_ids), 'loc', c.lat is not null, 'acc', c.acc, 'loc_at', c.loc_at,
+        'replies', coalesce((select jsonb_agg(jsonb_build_object('id', r.member_id, 'kind', r.kind, 'at', r.at) order by r.at)
+                              from public.help_replies r where r.call_id = c.id), '[]'::jsonb))
+      from public.help_calls c, me where c.member_id = me.id and c.closed_at is null),
+    'calls', coalesce((select jsonb_agg(jsonb_build_object('id', c.id, 'member', c.member_id, 'at', c.at,
+        'lat', c.lat, 'lng', c.lng, 'acc', c.acc, 'loc_at', c.loc_at, 'place', private.place_of(c.member_id, c.lat, c.lng),
+        'replies', coalesce((select jsonb_agg(jsonb_build_object('id', r.member_id, 'kind', r.kind, 'at', r.at) order by r.at)
+                              from public.help_replies r where r.call_id = c.id), '[]'::jsonb)) order by c.at desc)
+      from public.help_calls c join public.members o on o.id = c.member_id and o.active, me
+     where c.closed_at is null and me.id = any (c.to_ids)), '[]'::jsonb)) end
+$$;
+
+revoke all on function private.care_save(uuid, jsonb), private.care_people(uuid), private.help_tell(uuid, uuid, text) from public, anon, authenticated;
+revoke execute on function public.fam_help_send(), public.fam_help_loc(jsonb), public.fam_help_reply(uuid, text), public.fam_help_close(uuid, text),
+  public.fam_care_set(jsonb), public.fam_help() from public, anon;
+grant execute on function public.fam_help_send(), public.fam_help_loc(jsonb), public.fam_help_reply(uuid, text), public.fam_help_close(uuid, text),
+  public.fam_care_set(jsonb), public.fam_help() to authenticated;

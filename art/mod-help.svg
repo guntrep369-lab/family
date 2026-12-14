@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 112" width="112" height="112">
+  <!-- ขอความช่วยเหลือ: กระดิ่งทองเหลืองบนพื้นแดงอ่อน + เส้นเสียง (วาดเอง ไม่ใช้ภาพ AI) -->
+  <defs>
+    <clipPath id="c"><circle cx="56" cy="56" r="52"/></clipPath>
+    <radialGradient id="bg" cx="50%" cy="40%" r="65%"><stop offset="0" stop-color="#FFE9E5"/><stop offset="1" stop-color="#F8C9C2"/></radialGradient>
+    <linearGradient id="brass" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#F7D774"/><stop offset=".55" stop-color="#D9A531"/><stop offset="1" stop-color="#A9741A"/></linearGradient>
+  </defs>
+  <g clip-path="url(#c)">
+    <rect width="112" height="112" fill="url(#bg)"/>
+    <g fill="none" stroke="#C2352B" stroke-width="4.5" stroke-linecap="round" opacity=".9">
+      <path d="M22 40c-5 8-5 20 0 28"/>
+      <path d="M13 33c-8 13-8 29 0 42"/>
+      <path d="M90 40c5 8 5 20 0 28"/>
+      <path d="M99 33c8 13 8 29 0 42"/>
+    </g>
+    <path d="M56 22c2.8 0 5 2.2 5 5v2" fill="none" stroke="#8A5A12" stroke-width="4" stroke-linecap="round"/>
+    <path d="M56 28c-14 0-22 10-22 25v12l-7 9h58l-7-9V53c0-15-8-25-22-25z" fill="url(#brass)" stroke="#8A5A12" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M42 50c1-8 6-14 13-15" fill="none" stroke="#FFF3C4" stroke-width="4" stroke-linecap="round" opacity=".9"/>
+    <rect x="27" y="72" width="58" height="6" rx="3" fill="#B8801E" stroke="#8A5A12" stroke-width="2.5"/>
+    <circle cx="56" cy="85" r="6.5" fill="#C2352B" stroke="#8E2119" stroke-width="2.5"/>
+    <path d="M0 98q28-6 56 0t56 0v14H0z" fill="#C2352B" opacity=".18"/>
+  </g>
+</svg>
