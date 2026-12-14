@@ -144,6 +144,11 @@
       // พร้อมเพย์
       payList: function () { return rpc('fam_pay_list'); },
       paySet: function (v) { return rpc('fam_pay_set', { p_value: v }); },
+      // สวัสดีตอนเช้า (C7)
+      morning: function () { return rpc('fam_morning'); },
+      morningSend: function (mood) { return rpc('fam_morning_send', { p_mood: mood }); },
+      morningSeen: function (member) { return rpc('fam_morning_seen', { p_member: member }); },
+      morningSet: function (p) { return rpc('fam_morning_set', { p: p }); },
     };
   }
 
@@ -217,6 +222,31 @@
       });
       save();
     }
+    // สวัสดีตอนเช้า (C7): แม่เปิดใช้ ให้พี่ต้น + น้องเบียร์รู้ · 2 สัปดาห์ที่ผ่านมาส่งเกือบทุกวัน · วันนี้ยังไม่ส่ง
+    function bkkDay(t) { return new Date((t == null ? Date.now() : t) + 7 * 3600000).toISOString().slice(0, 10); }
+    function morn() {
+      if (!D.morning) {
+        var M = D.morning = { cfg: {}, watchers: [], checkins: [], seen: [] };
+        var by = function (n) { return D.members.find(function (m) { return m.name === n; }); };
+        var mom = by('แม่');
+        if (mom) {
+          M.cfg[mom.id] = { enabled: true, remind_at: '10:00', alert_at: '18:00' };
+          [by('พี่ต้น'), by('น้องเบียร์')].forEach(function (w) { if (w && w.user_id) M.watchers.push({ member_id: mom.id, watcher_id: w.id }); });
+          for (var i = 13; i >= 1; i--) {
+            if (i === 6 || i === 10) continue;                         // วันที่ลืมส่ง
+            var d = bkkDay(Date.now() - i * 864e5);
+            M.checkins.push({ member_id: mom.id, day: d, mood: i === 3 ? 'tired' : 'good',
+              at: d + 'T0' + (6 + (i % 3)) + ':' + String(10 + i * 3).slice(-2) + ':00+07:00' });
+          }
+        }
+        save();
+      }
+      return D.morning;
+    }
+    function watcherOf(owner, viewer) {
+      return active(owner) && active(viewer) && morn().watchers.some(function (w) { return w.member_id === owner && w.watcher_id === viewer; });
+    }
+    function mornOn(id) { var c = morn().cfg[id]; return !!(c && c.enabled); }
     function pays() {
       if (!D.pay) {
         D.pay = {};
@@ -606,6 +636,65 @@
         var r = G.FamPay.parse(v);
         if (r.error) return no(r.error);
         P[me] = { kind: r.kind, value: r.value }; save(); return wait(copy(P[me]));
+      },
+      morning: function () {
+        var me = mid(), M = morn(), day = bkkDay();
+        if (!me) return wait(null);
+        var c = M.cfg[me];
+        var todayOf = function (id) { var k = M.checkins.find(function (x) { return x.member_id === id && x.day === day; }); return k ? { mood: k.mood, at: k.at } : null; };
+        var days = function (id) {
+          var from = bkkDay(Date.now() - 13 * 864e5);
+          return M.checkins.filter(function (x) { return x.member_id === id && x.day >= from; })
+            .sort(function (a, b) { return a.day < b.day ? -1 : 1; }).map(function (x) { return { day: x.day, mood: x.mood }; });
+        };
+        return wait(copy({
+          day: day,
+          me: { on: !!(c && c.enabled), set: !!c, remind_at: c ? c.remind_at : '10:00', alert_at: c ? c.alert_at : '18:00',
+            watchers: M.watchers.filter(function (w) { return w.member_id === me; }).map(function (w) { return w.watcher_id; }),
+            today: todayOf(me),
+            seen: M.seen.filter(function (s) { return s.member_id === me && s.day === day && watcherOf(me, s.viewer_id); }).map(function (s) { return { id: s.viewer_id, at: s.at }; }),
+            days: days(me) },
+          watch: Object.keys(M.cfg).filter(function (id) { return M.cfg[id].enabled && watcherOf(id, me); }).map(function (id) {
+            return { id: id, remind_at: M.cfg[id].remind_at, today: todayOf(id),
+              seen: M.seen.some(function (s) { return s.member_id === id && s.day === day && s.viewer_id === me; }), days: days(id) };
+          }),
+        }));
+      },
+      morningSend: function (mood) {
+        var me = mid(), M = morn(), day = bkkDay();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (['good', 'tired', 'unwell'].indexOf(mood) < 0) return no('เลือกความรู้สึกก่อน');
+        var k = M.checkins.find(function (x) { return x.member_id === me && x.day === day; });
+        if (k) { k.mood = mood; k.at = iso(); } else M.checkins.push({ member_id: me, day: day, mood: mood, at: iso() });
+        save(); return wait({ day: day, mood: mood, at: iso() });
+      },
+      morningSeen: function (member) {
+        var me = mid(), M = morn(), day = bkkDay();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!watcherOf(member, me) || !mornOn(member)) return no('ไม่พบ');
+        if (!M.checkins.some(function (x) { return x.member_id === member && x.day === day; })) return no('วันนี้ยังไม่ได้ส่งสวัสดี');
+        if (!M.seen.some(function (s) { return s.member_id === member && s.day === day && s.viewer_id === me; }))
+          M.seen.push({ member_id: member, day: day, viewer_id: me, at: iso() });
+        save(); return wait();
+      },
+      morningSet: function (p) {
+        var me = mid(), M = morn();
+        if (!me) return no('ยังไม่ได้อยู่ในบ้าน');
+        if (!p || typeof p !== 'object' || Array.isArray(p)) return no('ข้อมูลไม่ถูกต้อง');
+        var c = M.cfg[me] || { enabled: true, remind_at: '10:00', alert_at: '18:00' };
+        var rem = 'remind_at' in p ? String(p.remind_at || '').slice(0, 5) : c.remind_at;
+        var al = 'alert_at' in p ? (p.alert_at ? String(p.alert_at).slice(0, 5) : null) : c.alert_at;
+        if (!/^\d\d:\d\d$/.test(rem) || rem < '05:00' || rem > '20:00') return no('เวลาเตือนต้องอยู่ระหว่าง 05:00–20:00');
+        if (al && al <= rem) return no('เวลาบอกคนที่เลือก ต้องหลังเวลาเตือน');
+        if ('watchers' in p) {
+          var ids = Array.isArray(p.watchers) ? p.watchers.filter(function (x, i, a) { return a.indexOf(x) === i; }) : null;
+          if (!ids || ids.some(function (i) { return i === me || !D.members.some(function (m) { return m.id === i && m.active && m.user_id; }); }))
+            return no('เลือกได้เฉพาะคนในบ้านที่มีบัญชี');
+          M.watchers = M.watchers.filter(function (w) { return w.member_id !== me; }).concat(ids.map(function (i) { return { member_id: me, watcher_id: i }; }));
+        }
+        if ('on' in p) c.enabled = !!p.on;
+        c.remind_at = rem; c.alert_at = al; M.cfg[me] = c;
+        save(); return wait();
       },
     };
 

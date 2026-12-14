@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 112" width="112" height="112">
+  <!-- สวัสดีตอนเช้า: พระอาทิตย์ขึ้นหลังเนิน + ดอกไม้ (วาดเอง ไม่ใช้ภาพ AI) -->
+  <defs>
+    <clipPath id="c"><circle cx="56" cy="56" r="52"/></clipPath>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFE3B0"/><stop offset="1" stop-color="#FFF7E4"/></linearGradient>
+    <radialGradient id="sun" cx="50%" cy="45%" r="50%"><stop offset="0" stop-color="#FFE48A"/><stop offset="1" stop-color="#F6B935"/></radialGradient>
+  </defs>
+  <g clip-path="url(#c)">
+    <rect width="112" height="112" fill="url(#sky)"/>
+    <g stroke="#F2A93B" stroke-width="5" stroke-linecap="round" opacity=".85">
+      <path d="M56 12v11M30 22l6 9M82 22l-6 9M13 44l10 4M99 44l-10 4"/>
+    </g>
+    <circle cx="56" cy="64" r="25" fill="url(#sun)"/>
+    <path d="M0 74c18-11 34-13 50-7s34 7 62-5v50H0z" fill="#86C793"/>
+    <path d="M0 86c22-9 42-8 60-2s34 5 52-3v31H0z" fill="#3F8F4E"/>
+    <g transform="translate(80 84)">
+      <g fill="#EC6C9E">
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9"/>
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9" transform="rotate(72)"/>
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9" transform="rotate(144)"/>
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9" transform="rotate(216)"/>
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9" transform="rotate(288)"/>
+      </g>
+      <circle r="5" fill="#F6C445"/>
+    </g>
+    <g transform="translate(34 92) scale(.7)">
+      <g fill="#FFFFFF">
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9"/>
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9" transform="rotate(72)"/>
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9" transform="rotate(144)"/>
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9" transform="rotate(216)"/>
+        <ellipse cx="0" cy="-9" rx="6.5" ry="9" transform="rotate(288)"/>
+      </g>
+      <circle r="5" fill="#F6C445"/>
+    </g>
+  </g>
+</svg>

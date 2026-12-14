@@ -162,12 +162,14 @@
       on ? S.api.pushStatus().catch(function () { return null; }) : null,
       on ? pushDevice().catch(function () { return null; }) : null,
       on ? S.api.payList().catch(function () { return null; }) : null,
+      on ? S.api.morning().catch(function () { return null; }) : null,
     ]);
     S.debts = r[0];
     S.loc = r[1] ? { me: r[1][0], list: r[1][1] } : null;
     S.push = r[2];
     S.pushDev = !!r[3];
     S.pay = r[4];
+    S.morning = r[5];
     if (r[3] && r[3].endpoint && !S.pushSynced) { S.pushSynced = true; quiet(pushRemember(r[3])); }
   }
   async function reload() {
@@ -180,6 +182,7 @@
     var h = location.hash.replace(/^#/, '');
     if (/^debt\//.test(h)) return { tab: 'debts', page: 'debt', id: h.slice(5) };
     if (h === 'debts' || h === 'me' || h === 'loc') return { tab: h, page: h };
+    if (h === 'morning') return { tab: 'home', page: 'morning' };
     return { tab: 'home', page: 'home' };
   }
 
@@ -195,6 +198,7 @@
     else if (r.page === 'debts') html = pageDebts();
     else if (r.page === 'me') html = pageMe();
     else if (r.page === 'loc') html = pageLoc();
+    else if (r.page === 'morning') html = pageMorning();
     else html = pageHome();
     var badge = todos().filter(function (x) { return x.t === 'ok'; }).length, asks = pings().length;
     app.innerHTML =
@@ -241,7 +245,7 @@
     await pushForget();
     try { await S.api.signOut(); } finally { S.leaving = false; }
     S.lock.wipe(); localStorage.removeItem(whoKey()); localStorage.removeItem(geoKey());
-    S.sess = null; S.info = null; S.debts = []; S.loc = null; S.geo = {}; S.push = null; S.pushDev = false; S.pushSynced = false; S.pay = null;
+    S.sess = null; S.info = null; S.debts = []; S.loc = null; S.geo = {}; S.push = null; S.pushDev = false; S.pushSynced = false; S.pay = null; S.morning = null;
     geoSync(); pollSync();
     if (S.map) { S.map.remove(); S.map = null; S.mapEl = null; }
     if (location.hash) history.replaceState(null, '', location.pathname + location.search);
@@ -488,6 +492,7 @@
    * หน้าบ้าน (แบบปกติและแบบง่าย) วาดจากรายการนี้ — โมดูลใหม่เพิ่มที่นี่ที่เดียว
    * id · name · art (art/mod-*.webp) · href (route) · on(me) ใครเปิดใช้ (ไม่ใส่ = ทุกคน) · line() บรรทัดสรุปใต้ชื่อ */
   var MODS = [
+    { id: 'morning', name: 'สวัสดีตอนเช้า', art: 'art/mod-morning.svg', href: '#morning', line: morningLine },
     { id: 'debt', name: 'สมุดหนี้', art: 'art/mod-debt.webp', href: '#debts', line: debtLine },
     { id: 'loc', name: 'ตำแหน่ง', art: 'art/mod-location.webp', href: '#loc', line: locSummary },
   ];
@@ -504,11 +509,12 @@
   }
 
   /* รายการต้องทำ — ใช้ทั้งหน้าบ้านปกติและแบบง่าย (แบบง่าย: ปุ่มเต็มความกว้าง คำบนปุ่มบอกชัดว่ากดแล้วเกิดอะไร) */
-  function todoRows() {
+  function todoRows(simple) {
     var rows = pings().map(function (p) {
       return { what: '<b>' + esc(member(p.from).name) + '</b>ขอดูตำแหน่งของคุณ<br><span class="muted small">' + ago(p.at) + '</span>',
         main: { act: 'loc-reply', id: p.from, ic: 'locate', t: 'ส่งให้', big: 'ส่งตำแหน่งให้' } };
     });
+    rows = rows.concat(morningRows(simple));
     todos().forEach(function (x) {
       if (x.t === 'ok') {
         var gotMoney = x.e.kind === 'repay' ? !x.v.iBorrow : x.v.iBorrow; // เราเป็นคนได้รับเงินในรายการนี้
@@ -534,7 +540,7 @@
       : '<button class="btn ' + cls + '" data-act="' + b.act + '" data-id="' + esc(b.id) + '">' + ic + t + '</button>';
   }
   function todoSection(big) {
-    var rows = todoRows();
+    var rows = todoRows(big);
     if (!rows.length) {
       return '<section class="page calm"><img class="calm-art" src="art/all-done.webp" alt="" width="104" height="104" decoding="async">' +
         '<div><h2>ไม่มีอะไรต้องทำ</h2><p class="muted small">มีรายการรอยืนยัน หรือถึงงวดผ่อนเมื่อไร จะขึ้นตรงนี้</p></div></section>';
@@ -542,6 +548,7 @@
     return '<section class="page"><div class="page-head"><h2>ต้องทำ</h2></div><ul class="todo' + (big ? ' big' : '') + '">' + rows.map(function (r) {
       return '<li><div class="what">' + r.what + '</div>' + (big
         ? '<div class="acts">' + todoBtn(r.main, 'primary', true) + (r.alt ? todoBtn(r.alt, 'quiet', true) : '') + '</div>'
+        : r.both ? '<div class="acts-s">' + todoBtn(r.main, 'small primary', false) + todoBtn(r.alt, 'small', false) + '</div>'
         : todoBtn(r.main, 'small' + (r.main.plain ? '' : ' primary'), false)) + '</li>';
     }).join('') + '</ul></section>';
   }
@@ -560,7 +567,7 @@
   /* หน้าแรกแบบง่าย (สำหรับผู้ใหญ่ในบ้าน) — ต้องทำ · โมดูลปุ่มใหญ่ · โทรหา */
   function pageSimple() {
     var m = me();
-    return '<div class="simple">' + helloHtml(m) + todoSection(true) +
+    return '<div class="simple">' + helloHtml(m) + morningHero() + todoSection(true) +
       '<section class="page">' + mods().map(function (x) { return modLink(x, true); }).join('') + '</section>' +
       callSection() +
       '<p class="simple-foot"><a class="btn quiet" href="#me">ตั้งค่าหน้าตาแอป</a></p></div>';
@@ -572,6 +579,165 @@
         return '<a class="call" href="tel:' + esc(x.phone) + '">' + icon('phone') + '<span>โทรหา ' + esc(x.name) + '<small>' + phoneText(x.phone) + '</small></span></a>';
       }).join('') + '</div>'
         : '<p class="muted">ยังไม่มีใครใส่เบอร์โทร ให้ลูก ๆ ใส่เบอร์ของตัวเองในหน้า "ฉัน" แล้วปุ่มโทรจะขึ้นตรงนี้</p>') + '</section>';
+  }
+
+  /* ── สวัสดีตอนเช้า (C7) ───────────────────────────────────────────────────
+   * แม่ส่งการ์ดสวัสดีเข้า LINE ทุกเช้าอยู่แล้ว → กดในแอป = ได้การ์ด (card.js) + คนที่แม่เลือกรู้ว่าแม่สบายดี
+   * ความรู้สึกเห็นเฉพาะคนที่เลือก (บนการ์ดไม่มี) · เตือนตามเวลาทำที่เซิร์ฟเวอร์ (private.morning_tick ทุก 10 นาที) */
+  var HEART = '<span class="heart" aria-hidden="true">❤</span> ';
+  var MOODS = { good: { t: 'สบายดี', e: '😊' }, tired: { t: 'เหนื่อยนิดหน่อย', e: '😌' }, unwell: { t: 'ไม่ค่อยสบาย', e: '🤒' } };
+  function bkkNow() { return new Date(Date.now() + 7 * 3600000).toISOString(); }
+  function mornDay() { return (S.morning && S.morning.day) || bkkNow().slice(0, 10); }
+  function dayName(day) { return G.FamCard.DAYS[G.FamCard.weekday(day)]; }
+  function dayVars(day) {
+    var c = G.FamCard.COLORS[G.FamCard.weekday(day)];
+    return ' style="--day:' + c.base + ';--day-soft:' + c.light + ';--day-deep:' + c.deep + '"';
+  }
+  function mornMe() { return S.morning && S.morning.me; }
+  function mornWatch() { return (S.morning && S.morning.watch) || []; }
+  async function mornLoad() { S.morning = await S.api.morning(); }
+  function lateFor(w) { return !w.today && bkkNow().slice(11, 16) >= w.remind_at; }
+  function morningLine() {
+    var mm = mornMe();
+    if (!mm) return 'ส่งการ์ดสวัสดีให้คนในบ้าน';
+    var bits = mornWatch().map(function (w) {
+      return esc(member(w.id).name) + (w.today ? ' ส่งแล้ว ' + hm(w.today.at) : ' ยังไม่ได้ส่ง');
+    });
+    if (mm.today) bits.unshift('วันนี้ส่งแล้ว ' + hm(mm.today.at));
+    else if (mm.on) bits.unshift('วันนี้ยังไม่ได้ส่ง');
+    return bits.join('<br>') || 'ส่งการ์ดสวัสดีให้คนในบ้าน';
+  }
+  // แถว "ต้องทำ": คนที่เราเฝ้าดู (ไม่ค่อยสบาย / ยังไม่ส่งเลยเวลา / ส่งแล้ว รอ ❤) + ของเราเอง (หน้าแรกแบบง่ายมีการ์ดใหญ่แทน)
+  function morningRows(simple) {
+    var rows = [], mm = mornMe();
+    if (!mm) return rows;
+    mornWatch().forEach(function (w) {
+      var m = member(w.id), n = esc(m.name);
+      var call = m.phone ? { href: 'tel:' + esc(m.phone), ic: 'phone', t: 'โทร', big: 'โทรหา' + n } : null;
+      var heart = { act: 'morning-seen', id: w.id, t: '❤ เห็นแล้ว', big: '❤ เห็นแล้ว' };
+      if (w.today && !w.seen) {
+        var ill = w.today.mood === 'unwell';
+        rows.push({ what: '<b>' + n + '</b>' + (ill ? 'อยากให้โทรหา' : 'ส่งสวัสดีแล้ว') +
+            '<br><span class="small ' + (ill ? 'late' : 'muted') + '">' + MOODS[w.today.mood].t + ' · ' + hm(w.today.at) + '</span>',
+          main: ill && call ? call : heart, alt: ill && call ? heart : null, both: !!(ill && call) });
+      } else if (lateFor(w)) {
+        rows.push({ what: '<b>' + n + '</b>ยังไม่ได้ส่งสวัสดีวันนี้<br><span class="small late">ปกติส่งก่อน ' + w.remind_at + ' น.</span>',
+          main: call || { href: '#morning', t: 'ดู', plain: true } });
+      }
+    });
+    if (!simple && mm.on && !mm.today) {
+      rows.push({ what: 'วันนี้ยังไม่ได้ส่งสวัสดีตอนเช้า<br><span class="muted small">' +
+          (mm.watchers.length ? esc(names(mm.watchers)) + ' รอดูอยู่' : 'กดแล้วได้การ์ดไปส่งใน LINE') + '</span>',
+        main: { href: '#morning', t: 'ส่ง', big: 'ส่งสวัสดีตอนเช้า' } });
+    }
+    return rows;
+  }
+  function morningHero() {
+    var mm = mornMe(), day = mornDay();
+    if (!mm) return '';
+    if (!mm.today) {
+      return '<a class="hero-morning" href="#morning"' + dayVars(day) + '><span class="sun" aria-hidden="true"></span>' +
+        '<span class="hm-body"><b>ส่งสวัสดีวัน' + dayName(day) + '</b><small>ได้การ์ดสวย ๆ ไปส่งใน LINE' +
+        (mm.on && mm.watchers.length ? ' ' + esc(names(mm.watchers)) + 'จะรู้ว่าคุณสบายดี' : '') + '</small></span>' + icon('chev', 'chev') + '</a>';
+    }
+    return '<a class="hero-morning done" href="#morning"' + dayVars(day) + '><span class="sun" aria-hidden="true"></span>' +
+      '<span class="hm-body"><b>ส่งสวัสดีแล้ว ' + hm(mm.today.at) + '</b><small>' +
+      (mm.seen.length ? HEART + esc(names(mm.seen.map(function (x) { return x.id; }))) + ' เห็นแล้ว' : 'กดเพื่อส่งการ์ดอีกครั้ง') +
+      '</small></span>' + icon('chev', 'chev') + '</a>';
+  }
+  // จุด 14 วัน (วันนี้อยู่ขวาสุด) — สีบอกความรู้สึก + มีคำอธิบายให้โปรแกรมอ่านหน้าจอ
+  function moodDots(days, day) {
+    var by = {}, base = Date.parse(day + 'T00:00:00Z'), out = '', n = 0;
+    (days || []).forEach(function (x) { by[x.day] = x.mood; });
+    for (var i = 13; i >= 0; i--) {
+      var d = new Date(base - i * 864e5).toISOString().slice(0, 10), m = by[d];
+      if (m) n++;
+      out += '<span class="d ' + (m || 'none') + (i ? '' : ' today') + '" title="' + dShort(d) + ' · ' + (m ? MOODS[m].t : i ? 'ไม่ได้ส่ง' : 'ยังไม่ส่ง') + '"></span>';
+    }
+    return '<div class="dots" role="img" aria-label="14 วันที่ผ่านมา ส่งสวัสดี ' + n + ' วัน">' + out + '</div>';
+  }
+
+  function pageMorning() {
+    var h = '<div class="page-head"><h1>สวัสดีตอนเช้า</h1></div>';
+    var mm = mornMe(), day = mornDay();
+    if (!mm) {
+      return h + '<section class="page empty"><h2>เปิดไม่ได้</h2><p>ต่อเน็ตไม่ได้ หรือระบบยังไม่พร้อม</p>' +
+        '<button class="btn primary" data-act="morning-refresh">ลองใหม่</button></section>';
+    }
+    var date = new Date(Date.parse(day + 'T05:00:00Z')).toLocaleDateString('th-TH', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Bangkok' });
+    var own = '';
+    var h0 = h; h = '';
+    h += '<section class="page morning"' + dayVars(day) + '><p class="m-date">' + date + '</p><h2 class="m-title">สวัสดีวัน' + dayName(day) + '</h2>';
+    if (!mm.today || S.mornEdit) {
+      var who = mm.on && mm.watchers.length ? esc(names(mm.watchers)) : '';
+      h += '<p class="m-ask">วันนี้เป็นอย่างไรบ้าง</p><div class="moods">' + ['good', 'tired', 'unwell'].map(function (k) {
+        var on = mm.today && mm.today.mood === k;
+        return '<button class="mood" data-act="morning-send" data-id="' + k + '"' + (on ? ' aria-pressed="true"' : '') + '>' +
+          '<span class="emo" aria-hidden="true">' + MOODS[k].e + '</span>' + MOODS[k].t + '</button>';
+      }).join('') + '</div>' +
+        '<p class="muted small">' + (who ? 'กดแล้วได้การ์ดไปส่งใน LINE · ' + who + 'จะรู้ว่าคุณส่งแล้ว · เลือก "ไม่ค่อยสบาย" ' + who + 'จะได้แจ้งเตือนให้โทรหา'
+          : 'กดแล้วได้การ์ดไปส่งใน LINE · ยังไม่ได้เลือกว่าให้ใครรู้ ตั้งได้ด้านล่าง') + '</p>' +
+        (S.mornEdit ? '<div class="btn-row" style="margin-top:12px"><button class="btn quiet" data-act="morning-cancel">ไม่เปลี่ยน</button></div>' : '');
+    } else {
+      h += '<div class="m-done"><p><b>ส่งแล้ว ' + hm(mm.today.at) + '</b> · ' + MOODS[mm.today.mood].e + ' ' + MOODS[mm.today.mood].t + '</p>' +
+        (mm.seen.length ? '<p class="m-seen">' + mm.seen.map(function (x) { return HEART + esc(member(x.id).name) + ' เห็นแล้ว ' + hm(x.at); }).join('<br>') + '</p>'
+          : mm.on && mm.watchers.length ? '<p class="muted small">ยังไม่มีใครเปิดดู</p>' : '') +
+        '<div class="btn-row"><button class="btn primary" data-act="morning-card">' + icon('share') + 'ส่งการ์ด</button>' +
+        '<button class="btn quiet" data-act="morning-mood">เปลี่ยนความรู้สึก</button></div></div>';
+    }
+    if (mm.days.length) h += '<div class="m-hist"><span class="muted small">14 วันที่ผ่านมา (ขวาสุด = วันนี้)</span>' + moodDots(mm.days, day) + '</div>';
+    h += '</section>';
+    own = h; h = '';
+    var w = mornWatch();
+    if (w.length) {
+      h += '<section class="page"><div class="page-head"><h2>คนที่ให้คุณรู้</h2></div><ul class="watch">' + w.map(function (x) {
+        var m = member(x.id), tag = x.today ? (x.today.mood === 'unwell' ? 'bad' : 'ok') : lateFor(x) ? 'late' : '';
+        return '<li><div class="w-top"><b>' + esc(m.name) + '</b><span class="tag ' + tag + '">' +
+          (x.today ? MOODS[x.today.mood].e + ' ' + MOODS[x.today.mood].t + ' · ' + hm(x.today.at) : 'ยังไม่ได้ส่ง · ปกติก่อน ' + x.remind_at + ' น.') + '</span></div>' +
+          moodDots(x.days, day) + '<div class="btn-row">' +
+          (x.today ? (x.seen ? '<span class="m-seen">' + HEART + 'คุณเห็นแล้ว</span>' : '<button class="btn small primary" data-act="morning-seen" data-id="' + esc(x.id) + '">❤ เห็นแล้ว</button>') : '') +
+          (m.phone ? '<a class="btn small" href="tel:' + esc(m.phone) + '">' + icon('phone') + 'โทรหา' + esc(m.name) + '</a>' : '') + '</div></li>';
+      }).join('') + '</ul></section>';
+    }
+    // ลูกที่ยังไม่ได้ใช้เอง: ดูคนที่ให้รู้ก่อน ส่งของตัวเองไว้ข้างล่าง
+    return h0 + (!mm.set && w.length ? h + own : own + h) + morningSettings();
+  }
+  function morningSettings() {
+    var mm = mornMe(), mine = me().id;
+    var ppl = members().filter(function (x) { return x.id !== mine && x.active && x.linked; });
+    var sel = mm.set ? mm.watchers : ppl.map(function (x) { return x.id; });           // ครั้งแรก: ติ๊กทุกคนไว้ให้
+    var rem = ['06:00', '07:00', '08:00', '09:00', '10:00', '11:00', '12:00'], al = ['12:00', '14:00', '16:00', '18:00', '20:00'];
+    if (rem.indexOf(mm.remind_at) < 0) { rem.push(mm.remind_at); rem.sort(); }
+    if (mm.alert_at && al.indexOf(mm.alert_at) < 0) { al.push(mm.alert_at); al.sort(); }
+    var opt = function (v, cur, t) { return '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + (t || v + ' น.') + '</option>'; };
+    var body = '<form id="morning-form" class="m-set" novalidate>' +
+      '<label class="check"><input type="checkbox" name="on"' + (!mm.set || mm.on ? ' checked' : '') + '><span>ใช้สวัสดีตอนเช้า<br>' +
+      '<span class="muted small">เตือนฉันถ้าลืมส่ง และบอกคนที่เลือกถ้าเงียบนาน</span></span></label>' +
+      '<fieldset class="checks"><legend>ให้ใครรู้ว่าคุณส่งแล้ว</legend>' + (ppl.length ? ppl.map(function (x) {
+        return '<label class="check"><input type="checkbox" name="w" value="' + esc(x.id) + '"' + (sel.indexOf(x.id) >= 0 ? ' checked' : '') + '><span>' + esc(x.name) + '</span></label>';
+      }).join('') : '<p class="muted small">ยังไม่มีคนในบ้านที่มีบัญชี ชวนลูก ๆ เข้าแอปก่อน</p>') + '</fieldset>' +
+      '<label class="field"><span>เตือนฉันถ้ายังไม่ส่งภายใน</span><select class="input" name="remind">' +
+      rem.map(function (v) { return opt(v, mm.remind_at); }).join('') + '</select></label>' +
+      '<label class="field"><span>บอกคนที่เลือก ถ้ายังเงียบถึง</span><select class="input" name="alert">' + opt('', mm.alert_at || '', 'ไม่ต้องบอก') +
+      al.map(function (v) { return opt(v, mm.alert_at); }).join('') + '</select></label>' +
+      '<p class="err" role="alert"></p><div class="btn-row"><button class="btn primary" type="submit">' + (mm.set ? 'บันทึก' : 'เริ่มใช้') + '</button></div>' +
+      (S.pushDev ? '' : '<p class="hint">เครื่องนี้ยังไม่ได้เปิดรับแจ้งเตือน เปิดได้ในหน้า "ฉัน" ไม่งั้นจะไม่มีอะไรเด้งเตือนในเครื่องนี้</p>') +
+      '<p class="muted small" style="margin-top:12px">คนที่เลือกเห็นเวลาที่ส่งกับความรู้สึก ผู้ดูแลก็ไม่เห็นถ้าไม่ได้ถูกเลือก · บนการ์ดไม่มีความรู้สึก · ' +
+      'ไม่ใช่ระบบฉุกเฉิน เจ็บป่วยฉุกเฉินโทร 1669</p></form>';
+    return '<section class="page"><details class="m-details"' + (mm.set ? '' : ' open') + '><summary><h2>' + (mm.set ? 'ตั้งค่า' : 'เริ่มใช้สวัสดีตอนเช้า') +
+      '</h2>' + icon('chev', 'chev') + '</summary>' + body + '</details></section>';
+  }
+  function morningCardSheet() {
+    var day = mornDay(), name = me().name, v = 0;
+    imgSheet('การ์ดสวัสดีวัน' + dayName(day), {
+      arg: 0,
+      head: '<p class="muted" style="margin-top:6px">กด "ส่ง LINE / แชร์" แล้วเลือกกลุ่มครอบครัว</p>',
+      foot: '<div class="btn-row" style="margin-top:10px"><button class="btn quiet" type="button" data-x="reroll">เปลี่ยนลายดอกไม้</button></div>',
+      make: function (vv) { return G.FamCard.morning({ day: day, name: name, variant: vv }).then(toBlob); },
+      name: function () { return 'sawasdee-' + day + '.png'; },
+      alt: function () { return 'การ์ดสวัสดีวัน' + dayName(day) + ' จาก ' + name; },
+      mount: function (el, build) { el.querySelector('[data-x=reroll]').addEventListener('click', function () { build(++v); }); },
+    });
   }
 
   /* ในหน้า "ฉัน": ตั้งหน้าตาของตัวเอง + เบอร์โทร */
@@ -2192,6 +2358,22 @@
         return render();
       }
       case 'loc-refresh': return busy(btn, async function () { await locLoad(); render(); });
+      case 'morning-refresh': return busy(btn, async function () { await mornLoad(); render(); });
+      case 'morning-send': return busy(btn, async function () {
+        var was = mornMe() && mornMe().today;
+        await S.api.morningSend(id);
+        S.mornEdit = false; await mornLoad(); render();
+        var mm = mornMe();
+        if (id === 'unwell' && mm.on && mm.watchers.length && !(was && was.mood === 'unwell')) toast('บอก' + names(mm.watchers) + 'แล้ว ว่าอยากให้โทรหา');
+        else if (was) toast('เปลี่ยนแล้ว');
+        if (!was) morningCardSheet();
+      });
+      case 'morning-card': return morningCardSheet();
+      case 'morning-mood': S.mornEdit = true; return render();
+      case 'morning-cancel': S.mornEdit = false; return render();
+      case 'morning-seen': return busy(btn, async function () {
+        await S.api.morningSeen(id); await mornLoad(); render(); toast('ส่งหัวใจให้' + member(id).name + 'แล้ว ❤');
+      });
       case 'loc-fit': return drawMarkers(true);
       case 'loc-focus': {
         var pp = (locList().people || []).find(function (x) { return x.id === id; });
@@ -2249,6 +2431,22 @@
       toast(k === 'big' ? (on ? 'ตัวหนังสือใหญ่ขึ้นแล้ว' : 'กลับเป็นตัวหนังสือปกติแล้ว')
         : (on ? 'เปิดหน้าแรกแบบง่ายแล้ว กด "บ้าน" เพื่อดู' : 'กลับเป็นหน้าแรกแบบเต็มแล้ว'));
     }).catch(function (x) { t.checked = !on; t.disabled = false; toast(G.FamData.thaiError(x), true); });
+  });
+  // ตั้งค่าสวัสดีตอนเช้า
+  document.addEventListener('submit', function (e) {
+    var f = e.target;
+    if (!f || f.id !== 'morning-form') return;
+    e.preventDefault();
+    var err = f.querySelector('.err'), btn = f.querySelector('[type=submit]');
+    var p = { on: f.elements.on.checked, remind_at: f.elements.remind.value, alert_at: f.elements.alert.value,
+      watchers: [].slice.call(f.querySelectorAll('[name=w]:checked')).map(function (x) { return x.value; }) };
+    err.textContent = '';
+    if (p.alert_at && p.alert_at <= p.remind_at) { err.textContent = 'เวลาบอกคนที่เลือก ต้องหลังเวลาเตือน'; return; }
+    var first = !mornMe().set;
+    quiet(busy(btn, async function () {
+      await S.api.morningSet(p); await mornLoad(); render();
+      toast(first && p.on ? 'เริ่มใช้แล้ว' : 'บันทึกแล้ว');
+    }));
   });
   // ติ๊กเปิด / ปิดแจ้งเตือนแต่ละเรื่อง
   document.addEventListener('change', function (e) {

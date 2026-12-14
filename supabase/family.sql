@@ -867,6 +867,9 @@ begin
   delete from public.push_outbox where (sent_at is not null and sent_at < now() - interval '7 days') or at < now() - interval '2 days';
   delete from public.push_subs where fails >= 5;
   delete from public.invite_fails where at < now() - interval '1 day';
+  delete from public.checkins where day < private.bkk_day() - 90;          -- สวัสดีตอนเช้า (C7) เก็บ 90 วัน
+  delete from public.checkin_seen where day < private.bkk_day() - 90;
+  perform private.morning_tick();                                          -- เตือนคนที่ยังไม่ส่งสวัสดี
   if exists (select 1 from public.push_outbox where sent_at is null and tries < 3 and at > now() - interval '1 day') then
     perform private.push_kick();
   end if;
@@ -1167,3 +1170,197 @@ $$;
 revoke all on function private.thai_id_ok(text) from public, anon, authenticated;
 revoke execute on function public.fam_pay_set(text), public.fam_pay_list() from public, anon;
 grant execute on function public.fam_pay_set(text), public.fam_pay_list() to authenticated;
+
+-- ════════════════════════════════════════════════════════════════════════════
+--  สวัสดีตอนเช้า (C7) — แม่ส่งการ์ดสวัสดีทุกเช้า = สัญญาณว่าสบายดี
+--  • วันละ 1 แถวต่อคน (วันตามเวลาไทย) กดซ้ำ = แก้ความรู้สึก
+--  • เห็นได้เฉพาะเจ้าของ + คนที่เจ้าของเลือก (care_watchers — ใช้ต่อกับปุ่มขอความช่วยเหลือ C28)
+--    ผู้ดูแลก็ไม่เห็นถ้าไม่ได้ถูกเลือก · เจ้าของตั้งเองเท่านั้น
+--  • เตือนตามเวลา: private.morning_tick() ถูกเรียกจาก housekeeping ทุก 10 นาที
+--  • ข้อความแจ้งเตือนไม่บอกอาการ ("แม่อยากให้โทรหา") · เก็บย้อนหลัง 90 วัน
+-- ════════════════════════════════════════════════════════════════════════════
+create table if not exists public.checkins (
+  member_id uuid not null references public.members (id) on delete cascade,
+  day       date not null,
+  mood      text not null check (mood in ('good', 'tired', 'unwell')),
+  at        timestamptz not null default now(),
+  primary key (member_id, day)
+);
+
+create table if not exists public.checkin_seen (
+  member_id uuid not null references public.members (id) on delete cascade,
+  day       date not null,
+  viewer_id uuid not null references public.members (id) on delete cascade,
+  at        timestamptz not null default now(),
+  primary key (member_id, day, viewer_id)
+);
+
+create table if not exists public.care_watchers (
+  member_id  uuid not null references public.members (id) on delete cascade,
+  watcher_id uuid not null references public.members (id) on delete cascade,
+  primary key (member_id, watcher_id),
+  check (member_id <> watcher_id)
+);
+create index if not exists care_watchers_watcher on public.care_watchers (watcher_id);
+
+create table if not exists public.morning_cfg (
+  member_id   uuid primary key references public.members (id) on delete cascade,
+  enabled     boolean not null default true,
+  remind_at   time not null default '10:00',
+  alert_at    time default '18:00',                 -- ว่าง = ไม่บอกคนที่เลือกเมื่อเงียบ
+  reminded_on date,                                 -- วันที่เตือนเจ้าของไปแล้ว (เตือนวันละครั้ง)
+  alerted_on  date,                                 -- วันที่บอกคนที่เลือกไปแล้ว
+  check (alert_at is null or alert_at > remind_at)
+);
+
+alter table public.checkins enable row level security;
+alter table public.checkin_seen enable row level security;
+alter table public.care_watchers enable row level security;
+alter table public.morning_cfg enable row level security;
+revoke all on public.checkins, public.checkin_seen, public.care_watchers, public.morning_cfg from anon, authenticated;
+
+create or replace function private.bkk_day(p_at timestamptz default now()) returns date
+language sql stable set search_path = '' as $$ select (p_at at time zone 'Asia/Bangkok')::date $$;
+
+-- คนนี้ (p_viewer) ถูกเจ้าของ (p_member) เลือกให้รู้ + ทั้งคู่ยังใช้งานอยู่
+create or replace function private.is_watcher(p_member uuid, p_viewer uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select exists (select 1 from public.care_watchers w
+                   join public.members o on o.id = w.member_id and o.active
+                   join public.members v on v.id = w.watcher_id and v.active
+                  where w.member_id = p_member and w.watcher_id = p_viewer)
+$$;
+
+-- ส่งสวัสดีวันนี้ (กดซ้ำ = แก้ความรู้สึก) · "ไม่ค่อยสบาย" → บอกคนที่เลือกทันที (ครั้งเดียวต่อวัน)
+create or replace function public.fam_morning_send(p_mood text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_me uuid := private.my_mid();
+  v_day date := private.bkk_day();
+  v_old text;
+  v_name text;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if coalesce(p_mood, '') not in ('good', 'tired', 'unwell') then raise exception 'เลือกความรู้สึกก่อน' using errcode = 'P0001'; end if;
+  select mood into v_old from public.checkins where member_id = v_me and day = v_day;
+  insert into public.checkins (member_id, day, mood) values (v_me, v_day, p_mood)
+  on conflict (member_id, day) do update set mood = excluded.mood, at = now();
+  if p_mood = 'unwell' and v_old is distinct from 'unwell'
+     and exists (select 1 from public.morning_cfg where member_id = v_me and enabled) then
+    select name into v_name from public.members where id = v_me;
+    perform private.notify(w.watcher_id, 'family', v_name || 'อยากให้โทรหา เปิดดูในแอป', './#morning', 'morning-' || v_me)
+       from public.care_watchers w where w.member_id = v_me and private.is_watcher(v_me, w.watcher_id);
+  end if;
+  return jsonb_build_object('day', v_day, 'mood', p_mood, 'at', now());
+end $$;
+
+-- คนที่ถูกเลือกกด ❤ "เห็นแล้ว" ของวันนี้ → เจ้าของได้แจ้งเตือน (ครั้งเดียวต่อคนต่อวัน)
+create or replace function public.fam_morning_seen(p_member uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.my_mid(); v_day date := private.bkk_day(); v_name text;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if not private.is_watcher(p_member, v_me)
+     or not exists (select 1 from public.morning_cfg where member_id = p_member and enabled) then
+    raise exception 'ไม่พบ' using errcode = 'P0001';
+  end if;
+  if not exists (select 1 from public.checkins where member_id = p_member and day = v_day) then
+    raise exception 'วันนี้ยังไม่ได้ส่งสวัสดี' using errcode = 'P0001';
+  end if;
+  insert into public.checkin_seen (member_id, day, viewer_id) values (p_member, v_day, v_me) on conflict do nothing;
+  if found then
+    select name into v_name from public.members where id = v_me;
+    perform private.notify(p_member, 'family', v_name || 'เห็นสวัสดีของคุณแล้ว ❤', './#morning', 'morning-seen');
+  end if;
+end $$;
+
+-- ตั้งค่าของตัวเอง p: {on?, remind_at?: 'HH:MM', alert_at?: 'HH:MM' | null, watchers?: [member id]}
+create or replace function public.fam_morning_set(p jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_me uuid := private.my_mid();
+  v_ids uuid[];
+  v_rem time;
+  v_alert time;
+begin
+  if v_me is null then raise exception 'ยังไม่ได้อยู่ในบ้าน' using errcode = 'P0001'; end if;
+  if p is null or jsonb_typeof(p) <> 'object' then raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001'; end if;
+  insert into public.morning_cfg (member_id) values (v_me) on conflict (member_id) do nothing;
+  select remind_at, alert_at into v_rem, v_alert from public.morning_cfg where member_id = v_me;
+  if p ? 'remind_at' then v_rem := (p ->> 'remind_at')::time; end if;
+  if p ? 'alert_at' then v_alert := nullif(p ->> 'alert_at', '')::time; end if;
+  if v_rem is null or v_rem < '05:00' or v_rem > '20:00' then raise exception 'เวลาเตือนต้องอยู่ระหว่าง 05:00–20:00' using errcode = 'P0001'; end if;
+  if v_alert is not null and v_alert <= v_rem then raise exception 'เวลาบอกคนที่เลือก ต้องหลังเวลาเตือน' using errcode = 'P0001'; end if;
+  -- เลยเวลาไปแล้ววันนี้ = ไม่เตือนย้อน (กันวันแรกที่เปิด ลูกได้แจ้งเตือนทันที)
+  update public.morning_cfg set
+    enabled = coalesce((p ->> 'on')::boolean, enabled), remind_at = v_rem, alert_at = v_alert,
+    reminded_on = case when (now() at time zone 'Asia/Bangkok')::time >= v_rem then private.bkk_day() else reminded_on end,
+    alerted_on = case when v_alert is not null and (now() at time zone 'Asia/Bangkok')::time >= v_alert then private.bkk_day() else alerted_on end
+  where member_id = v_me;
+  if p ? 'watchers' then
+    if jsonb_typeof(p -> 'watchers') <> 'array' or jsonb_array_length(p -> 'watchers') > 20 then
+      raise exception 'ข้อมูลไม่ถูกต้อง' using errcode = 'P0001';
+    end if;
+    select coalesce(array_agg(distinct x::uuid), '{}') into v_ids from jsonb_array_elements_text(p -> 'watchers') x;
+    if exists (select 1 from unnest(v_ids) i where i = v_me
+                  or not exists (select 1 from public.members m where m.id = i and m.active and m.user_id is not null)) then
+      raise exception 'เลือกได้เฉพาะคนในบ้านที่มีบัญชี' using errcode = 'P0001';
+    end if;
+    delete from public.care_watchers where member_id = v_me and watcher_id <> all (v_ids);
+    insert into public.care_watchers (member_id, watcher_id) select v_me, i from unnest(v_ids) i on conflict do nothing;
+  end if;
+end $$;
+
+-- ของฉัน + คนที่เลือกให้ฉันรู้ (14 วันล่าสุด)
+create or replace function public.fam_morning() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  with me as (select private.my_mid() as id), d as (select private.bkk_day() as day)
+  select case when (select id from me) is null then null else jsonb_build_object(
+    'day', (select day from d),
+    'me', (select jsonb_build_object(
+        'on', coalesce(c.enabled, false), 'set', c.member_id is not null,
+        'remind_at', to_char(coalesce(c.remind_at, '10:00'), 'HH24:MI'),
+        'alert_at', case when c.member_id is null then '18:00' else to_char(c.alert_at, 'HH24:MI') end,
+        'watchers', coalesce((select jsonb_agg(w.watcher_id) from public.care_watchers w where w.member_id = me.id), '[]'::jsonb),
+        'today', (select jsonb_build_object('mood', k.mood, 'at', k.at) from public.checkins k, d where k.member_id = me.id and k.day = d.day),
+        'seen', coalesce((select jsonb_agg(jsonb_build_object('id', s.viewer_id, 'at', s.at) order by s.at)
+                            from public.checkin_seen s, d where s.member_id = me.id and s.day = d.day
+                             and private.is_watcher(me.id, s.viewer_id)), '[]'::jsonb),
+        'days', coalesce((select jsonb_agg(jsonb_build_object('day', k.day, 'mood', k.mood) order by k.day)
+                            from public.checkins k, d where k.member_id = me.id and k.day > d.day - 14), '[]'::jsonb))
+      from me left join public.morning_cfg c on c.member_id = me.id),
+    'watch', coalesce((select jsonb_agg(jsonb_build_object(
+        'id', c.member_id,
+        'remind_at', to_char(c.remind_at, 'HH24:MI'),
+        'today', (select jsonb_build_object('mood', k.mood, 'at', k.at) from public.checkins k, d where k.member_id = c.member_id and k.day = d.day),
+        'seen', exists (select 1 from public.checkin_seen s, d, me where s.member_id = c.member_id and s.day = d.day and s.viewer_id = me.id),
+        'days', coalesce((select jsonb_agg(jsonb_build_object('day', k.day, 'mood', k.mood) order by k.day)
+                            from public.checkins k, d where k.member_id = c.member_id and k.day > d.day - 14), '[]'::jsonb)))
+      from public.morning_cfg c, me where c.enabled and private.is_watcher(c.member_id, me.id)), '[]'::jsonb)) end
+$$;
+
+-- ทุก 10 นาที (เรียกจาก housekeeping): ยังไม่ส่งถึงเวลาเตือน → เตือนเจ้าของ · ถึงเวลาบอก → บอกคนที่เลือก
+create or replace function private.morning_tick(p_now timestamptz default now()) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_day date := private.bkk_day(p_now);
+  v_t time := (p_now at time zone 'Asia/Bangkok')::time;
+  r record;
+begin
+  for r in select c.*, m.name from public.morning_cfg c join public.members m on m.id = c.member_id and m.active
+            where c.enabled and not exists (select 1 from public.checkins k where k.member_id = c.member_id and k.day = v_day) loop
+    if v_t >= r.remind_at and r.reminded_on is distinct from v_day then
+      update public.morning_cfg set reminded_on = v_day where member_id = r.member_id;
+      perform private.notify(r.member_id, 'family', 'ส่งสวัสดีตอนเช้าให้ลูก ๆ หรือยัง', './#morning', 'morning');
+    end if;
+    if r.alert_at is not null and v_t >= r.alert_at and r.alerted_on is distinct from v_day then
+      update public.morning_cfg set alerted_on = v_day where member_id = r.member_id;
+      perform private.notify(w.watcher_id, 'family', r.name || 'ยังไม่ได้ส่งสวัสดีวันนี้ ลองโทรหาดูไหม', './#morning', 'morning-' || r.member_id)
+         from public.care_watchers w where w.member_id = r.member_id and private.is_watcher(r.member_id, w.watcher_id);
+    end if;
+  end loop;
+end $$;
+
+revoke all on function private.bkk_day(timestamptz), private.is_watcher(uuid, uuid), private.morning_tick(timestamptz) from public, anon, authenticated;
+revoke execute on function public.fam_morning_send(text), public.fam_morning_seen(uuid), public.fam_morning_set(jsonb), public.fam_morning() from public, anon;
+grant execute on function public.fam_morning_send(text), public.fam_morning_seen(uuid), public.fam_morning_set(jsonb), public.fam_morning() to authenticated;

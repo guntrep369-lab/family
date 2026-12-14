@@ -694,3 +694,132 @@ test('หน้าตาแอป + เบอร์โทร: ตั้งเอ
   await as('sis');
   assert.equal((await row(ids.mom)).phone, null);
 });
+
+test('สวัสดีตอนเช้า: เห็นเฉพาะคนที่เจ้าของเลือก / กดซ้ำ = แก้ / เตือนวันละครั้ง / แจ้งเตือนไม่บอกอาการ', async () => {
+  const { as, q, one, err, ids, outbox } = await family();
+  const M = () => one('select public.fam_morning()');
+  const at = (hhmm) => `select private.morning_tick((private.bkk_day()::timestamp + time '${hhmm}') at time zone 'Asia/Bangkok')`;
+  const resetDay = async (id) => { await as('owner'); await q('update public.morning_cfg set reminded_on = null, alerted_on = null where member_id = $1', [id]); };
+  for (const w of ['gun', 'mom', 'sis']) { await as(w); await q('select public.fam_push_save($1)', [SUB(w)]); }
+
+  // คนนอก / ยังไม่อยู่ในบ้าน
+  await as('anon');
+  for (const f of ["fam_morning()", "fam_morning_send('good')", "fam_morning_set('{}')"])
+    assert.match(await err('select public.' + f), /permission denied/);
+  await as('out');
+  assert.equal(await M(), null);
+  assert.match(await err("select public.fam_morning_send('good')"), /ยังไม่ได้อยู่ในบ้าน/);
+  await as('mom');
+  for (const t of ['public.checkins', 'public.checkin_seen', 'public.care_watchers', 'public.morning_cfg'])
+    assert.match(await err('select * from ' + t), /permission denied/);
+  assert.match(await err('select private.morning_tick()'), /permission denied/);
+
+  // แม่ยังไม่ได้ตั้ง: ส่งได้ (ได้การ์ด) แต่ไม่มีใครเห็น ไม่มีใครได้แจ้งเตือน
+  let m = await M();
+  assert.equal(m.me.on, false); assert.equal(m.me.set, false); assert.equal(m.me.alert_at, '18:00');
+  assert.match(await err("select public.fam_morning_send('happy')"), /เลือกความรู้สึก/);
+  await q("select public.fam_morning_send('unwell')");
+  assert.equal((await outbox()).length, 0);
+  await as('gun');
+  assert.deepEqual((await M()).watch, []);
+
+  // แม่เลือกให้กันรู้คนเดียว (ใส่ตัวเอง / คนนอก = ไม่ได้)
+  await as('mom');
+  assert.match(await err('select public.fam_morning_set($1)', [{ watchers: [ids.mom] }]), /เฉพาะคนในบ้าน/);
+  assert.match(await err('select public.fam_morning_set($1)', [{ watchers: ['99999999-9999-4999-8999-999999999999'] }]), /เฉพาะคนในบ้าน/);
+  assert.match(await err('select public.fam_morning_set($1)', [{ remind_at: '04:00' }]), /05:00–20:00/);
+  assert.match(await err('select public.fam_morning_set($1)', [{ remind_at: '10:00', alert_at: '09:00' }]), /หลังเวลาเตือน/);
+  await q('select public.fam_morning_set($1)', [{ on: true, remind_at: '09:30', alert_at: '17:00', watchers: [ids.gun] }]);
+  m = await M();
+  assert.equal(m.me.on, true); assert.equal(m.me.remind_at, '09:30'); assert.equal(m.me.alert_at, '17:00');
+  assert.deepEqual(m.me.watchers, [ids.gun]);
+  assert.equal(m.me.today.mood, 'unwell');
+
+  // กดซ้ำวันเดียวกัน = แก้ ไม่เพิ่มแถว · เปลี่ยนเป็น "ไม่ค่อยสบาย" → กันได้แจ้งเตือน ไม่บอกอาการ · กดซ้ำไม่แจ้งซ้ำ
+  await q("select public.fam_morning_send('good')");
+  await q("select public.fam_morning_send('unwell')");
+  await q("select public.fam_morning_send('unwell')");
+  let ob = (await outbox()).filter(r => r.url === './#morning');
+  assert.equal(ob.length, 1);
+  assert.equal(ob[0].member_id, ids.gun);
+  assert.match(ob[0].body, /^แม่อยากให้โทรหา/);
+  assert.doesNotMatch(ob[0].body, /สบาย|ป่วย|เหนื่อย/);
+  await as('owner');
+  assert.equal(await one('select count(*)::int from public.checkins'), 1);
+
+  // กันเห็น · เบียร์ (ไม่ได้ถูกเลือก) ไม่เห็น ทำ ❤ ไม่ได้
+  await as('gun');
+  m = await M();
+  assert.equal(m.watch.length, 1);
+  assert.equal(m.watch[0].id, ids.mom); assert.equal(m.watch[0].today.mood, 'unwell'); assert.equal(m.watch[0].seen, false);
+  await as('sis');
+  assert.deepEqual((await M()).watch, []);
+  assert.match(await err('select public.fam_morning_seen($1)', [ids.mom]), /ไม่พบ/);
+
+  // กันกด ❤ → แม่ได้แจ้งเตือนครั้งเดียว · แม่เห็นว่าใครเห็นแล้ว
+  await as('gun');
+  await q('select public.fam_morning_seen($1)', [ids.mom]);
+  await q('select public.fam_morning_seen($1)', [ids.mom]);
+  assert.equal((await M()).watch[0].seen, true);
+  ob = (await outbox()).filter(r => r.member_id === ids.mom);
+  assert.equal(ob.length, 1);
+  assert.match(ob[0].body, /^กันเห็นสวัสดีของคุณแล้ว/);
+  await as('mom');
+  assert.deepEqual((await M()).me.seen.map(s => s.id), [ids.gun]);
+
+  // เตือนตามเวลา: เบียร์เปิดใช้ ให้แม่รู้ · ยังไม่ส่ง
+  await as('sis');
+  await q('select public.fam_morning_set($1)', [{ on: true, remind_at: '10:00', alert_at: '18:00', watchers: [ids.mom] }]);
+  await resetDay(ids.sis);
+  const count = async () => (await outbox()).filter(r => r.url === './#morning').length;
+  const before = await count();
+  await q(at('09:55'));                                   // ยังไม่ถึงเวลา
+  assert.equal(await count(), before);
+  await q(at('10:05'));                                   // เตือนเบียร์เอง
+  await q(at('10:15'));                                   // ไม่เตือนซ้ำ
+  ob = (await outbox()).filter(r => r.url === './#morning').slice(before);
+  assert.equal(ob.length, 1);
+  assert.equal(ob[0].member_id, ids.sis);
+  await q(at('18:05'));                                   // ถึงเวลาบอก → แม่ได้แจ้งเตือน
+  await q(at('18:15'));
+  ob = (await outbox()).filter(r => r.url === './#morning').slice(before);
+  assert.equal(ob.length, 2);
+  assert.equal(ob[1].member_id, ids.mom);
+  assert.match(ob[1].body, /^เบียร์ยังไม่ได้ส่งสวัสดีวันนี้/);
+
+  // ส่งแล้ว = ไม่เตือน · ปิดใช้ = ไม่เตือน ไม่มีใครเห็น
+  await as('gun');
+  await q('select public.fam_morning_set($1)', [{ on: true, alert_at: '', watchers: [ids.mom] }]);
+  await q("select public.fam_morning_send('good')");
+  await resetDay(ids.gun);
+  const b2 = await count();
+  await q(at('23:50'));
+  assert.equal(await count(), b2);
+  await as('sis');
+  await q('select public.fam_morning_set($1)', [{ on: false }]);
+  await resetDay(ids.sis);
+  await q(at('23:50'));
+  assert.equal(await count(), b2);
+  await as('mom');
+  assert.deepEqual((await M()).watch.map(w => w.id), [ids.gun]);
+  assert.equal((await M()).watch[0].today.mood, 'good');
+
+  // เปิดใช้วันแรกหลังเวลาบอกแล้ว = ไม่แจ้งย้อน
+  await as('owner');
+  await q('delete from public.morning_cfg where member_id = $1', [ids.sis]);
+  await as('sis');
+  await q('select public.fam_morning_set($1)', [{ on: true, remind_at: '05:00', alert_at: '05:10', watchers: [ids.mom] }]);
+  const b3 = await count();
+  await q(at('23:55'));
+  // เวลาจริงตอนรันทดสอบหลัง 05:10 → ไม่แจ้ง · ก่อน 05:00 → แจ้งตามปกติ (ทั้ง 2 อย่างถูก)
+  const nowT = await one("select to_char(now() at time zone 'Asia/Bangkok', 'HH24:MI')");
+  if (nowT >= '05:10') assert.equal(await count(), b3);
+
+  // คนที่ถูกเลือกถูกปิดบัญชี → ไม่เห็น ไม่ได้แจ้งเตือน
+  await as('gun');
+  await q('select public.fam_member_set($1, $2, $3, false)', [ids.mom, 'แม่', 'member']);
+  await as('sis');
+  await q('select public.fam_morning_set($1)', [{ watchers: [ids.gun] }]);
+  await as('gun');
+  assert.deepEqual((await M()).watch.map(w => w.id), [ids.sis]);
+});
